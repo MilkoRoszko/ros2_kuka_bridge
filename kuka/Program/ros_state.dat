@@ -1,0 +1,6 @@
+&ACCESS RVO
+&REL 1
+DEFDAT ros_state
+DECL BOOL ros_state_was_conn=FALSE
+DECL INT ros_state_seq=0
+ENDDAT

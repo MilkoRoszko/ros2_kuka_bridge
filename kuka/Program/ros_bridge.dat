@@ -1,0 +1,24 @@
+&ACCESS RVO
+&REL 1
+DEFDAT ros_bridge PUBLIC
+;FOLD Shared with the Submit interpreter (ros_state.src)
+DECL GLOBAL INT ROS_ACTIVE_CMD_ID=0
+DECL GLOBAL BOOL ROS_CMD_BUSY=FALSE
+DECL GLOBAL INT ROS_STATE_PERIOD_MS=20
+;ENDFOLD (Shared with the Submit interpreter (ros_state.src))
+;FOLD Safety limits applied on the robot side (independent of the PC)
+DECL GLOBAL REAL ROS_MAX_PTP_VEL=50.0
+DECL GLOBAL REAL ROS_PTP_ACC=50.0
+DECL GLOBAL REAL ROS_MAX_LIN_VEL=0.25
+;ENDFOLD (Safety limits applied on the robot side (independent of the PC))
+;FOLD Internal state of ros_bridge.src
+DECL BOOL ros_cmd_was_conn=FALSE
+DECL BOOL ros_aborted=FALSE
+DECL INT ros_cmd_type=0
+DECL REAL ros_cmd_vel=0.0
+DECL INT ros_cmd_tool=0
+DECL INT ros_cmd_base=0
+DECL E6AXIS ros_cmd_axis={A1 0.0,A2 0.0,A3 0.0,A4 0.0,A5 0.0,A6 0.0,E1 0.0,E2 0.0,E3 0.0,E4 0.0,E5 0.0,E6 0.0}
+DECL FRAME ros_cmd_frame={X 0.0,Y 0.0,Z 0.0,A 0.0,B 0.0,C 0.0}
+;ENDFOLD (Internal state of ros_bridge.src)
+ENDDAT

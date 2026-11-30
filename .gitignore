@@ -1,0 +1,12 @@
+build/
+build-*/
+install/
+log/
+compile_commands.json
+imgui.ini
+kuka_gui.ini
+.vscode/
+.idea/
+*.swp
+.cache/
+__pycache__/

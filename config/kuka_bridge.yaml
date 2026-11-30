@@ -1,0 +1,29 @@
+# KUKA Agilus <-> ROS 2 bridge configuration.
+#
+# Valid ROS 2 parameter file:  ros2 run kuka_agilus_bridge kuka_bridge_node --ros-args --params-file config/kuka_bridge.yaml
+# Also read directly by the GUI: kuka_gui --config config/kuka_bridge.yaml
+# Keep one "key: value" per line (the GUI uses a simple reader).
+
+kuka_bridge:
+  ros__parameters:
+    # --- connection: must match kuka/EthernetKRL/RosState.xml and RosCmd.xml ---
+    robot_ip: "172.31.1.147"       # KLI address of the KRC 4 (use 127.0.0.1 for the simulator)
+    state_port: 54600              # RosState.xml <INTERNAL><PORT>
+    command_port: 54601            # RosCmd.xml   <INTERNAL><PORT>
+    connect_timeout_ms: 2000
+    reconnect_interval_ms: 1000
+    state_timeout_ms: 500          # no RobotState for this long = stale
+
+    # --- command limits (the robot applies its own limits in ros_bridge.dat) ---
+    max_inflight_commands: 8       # EKI keeps max. 16 records per element
+    max_ptp_velocity_percent: 50.0
+    max_lin_velocity_mm_s: 250.0
+    default_ptp_velocity_percent: 10.0
+    default_lin_velocity_mm_s: 100.0
+    default_tool: 1                # TOOL_DATA[n], 0 = flange
+    default_base: 0                # BASE_DATA[n], 0 = world
+
+    # --- ROS 2 ---
+    joint_names: ["joint_a1", "joint_a2", "joint_a3", "joint_a4", "joint_a5", "joint_a6"]
+    base_frame_id: "base_link"
+    accept_motion_commands: false  # ROS topics may move the robot only when true

@@ -1,0 +1,116 @@
+&ACCESS RVO
+&REL 1
+&PARAM EDITMASK = *
+&PARAM DISKPATH = KRC:\R1\Program\RosBridge
+DEF ros_state( )
+;=====================================================================
+; KUKA Agilus <-> ROS 2 bridge - state publisher (Submit interpreter)
+;
+; Channel : RosState (EthernetKRL\RosState.xml, KRC = TCP server :54600)
+; Sends   : <RobotState> every ROS_STATE_PERIOD_MS
+; Receives: <RobotControl><Ov>..</Ov></RobotControl>     -> $OV_PRO
+;           <RobotControl><Abort>1</Abort></RobotControl> -> $FLAG[42]
+;
+; Call from sps.sub (see kuka/sps_snippet.src):
+;   USER INIT : ros_state_init()
+;   USER PLC  : ros_state_cycle()
+;
+; Never put WAIT statements in here - this code runs in the PLC loop.
+; Uses $TIMER[20] and $FLAG[40..42].
+;=====================================================================
+END
+
+GLOBAL DEF ros_state_init()
+  DECL EKI_STATUS RET
+  ros_state_was_conn=FALSE
+  ros_state_seq=0
+  $TIMER_STOP[20]=TRUE
+  $TIMER[20]=0
+  $TIMER_STOP[20]=FALSE
+  RET=EKI_Init("RosState")
+  RET=EKI_Open("RosState")
+END
+
+GLOBAL DEF ros_state_cycle()
+  DECL EKI_STATUS RET
+  DECL FRAME pos
+  INT mode, ov
+
+  ;--- connection supervision ($FLAG[40] = ALIVE) ---------------------
+  IF $FLAG[40] THEN
+    ros_state_was_conn=TRUE
+  ELSE
+    IF ros_state_was_conn THEN
+      ; client gone: drop stale data, listen for the next client
+      RET=EKI_ClearBuffer("RosState","RobotControl")
+      RET=EKI_Open("RosState")
+      ros_state_was_conn=FALSE
+    ENDIF
+    RETURN
+  ENDIF
+
+  ;--- override from the PC (keep only the newest value) -------------
+  IF $FLAG[41] THEN
+    $FLAG[41]=FALSE
+    ov=-1
+    RET=EKI_CheckBuffer("RosState","RobotControl/Ov")
+    WHILE RET.Buff>0
+      RET=EKI_GetInt("RosState","RobotControl/Ov",ov)
+    ENDWHILE
+    IF (ov>=0) AND (ov<=100) THEN
+      $OV_PRO=ov
+    ENDIF
+  ENDIF
+
+  ;--- periodic state message ----------------------------------------
+  IF $TIMER[20]>=ROS_STATE_PERIOD_MS THEN
+    $TIMER[20]=0
+
+    ; the abort memory is only used for the flag; drain it so it can
+    ; never overflow (overflow would close the connection)
+    RET=EKI_CheckBuffer("RosState","RobotControl/Abort")
+    IF RET.Buff>0 THEN
+      RET=EKI_ClearBuffer("RosState","RobotControl/Abort")
+    ENDIF
+
+    pos={X 0.0,Y 0.0,Z 0.0,A 0.0,B 0.0,C 0.0}
+    IF VARSTATE("$POS_ACT")==#INITIALIZED THEN
+      pos=$POS_ACT
+    ENDIF
+
+    SWITCH $MODE_OP
+      CASE #T1
+        mode=1
+      CASE #T2
+        mode=2
+      CASE #AUT
+        mode=3
+      CASE #EX
+        mode=4
+      DEFAULT
+        mode=0
+    ENDSWITCH
+
+    ros_state_seq=ros_state_seq+1
+    IF ros_state_seq>=1000000 THEN
+      ros_state_seq=0
+    ENDIF
+
+    RET=EKI_SetFrame("RosState","RobotState/Pos",pos)
+    RET=EKI_SetReal("RosState","RobotState/Axis/@A1",$AXIS_ACT.A1)
+    RET=EKI_SetReal("RosState","RobotState/Axis/@A2",$AXIS_ACT.A2)
+    RET=EKI_SetReal("RosState","RobotState/Axis/@A3",$AXIS_ACT.A3)
+    RET=EKI_SetReal("RosState","RobotState/Axis/@A4",$AXIS_ACT.A4)
+    RET=EKI_SetReal("RosState","RobotState/Axis/@A5",$AXIS_ACT.A5)
+    RET=EKI_SetReal("RosState","RobotState/Axis/@A6",$AXIS_ACT.A6)
+    RET=EKI_SetInt("RosState","RobotState/Status/@Mode",mode)
+    RET=EKI_SetInt("RosState","RobotState/Status/@Ov",$OV_PRO)
+    RET=EKI_SetInt("RosState","RobotState/Status/@Tool",$ACT_TOOL)
+    RET=EKI_SetInt("RosState","RobotState/Status/@Base",$ACT_BASE)
+    RET=EKI_SetBool("RosState","RobotState/Status/@Peri",$PERI_RDY)
+    RET=EKI_SetBool("RosState","RobotState/Status/@Busy",ROS_CMD_BUSY)
+    RET=EKI_SetInt("RosState","RobotState/Status/@CmdId",ROS_ACTIVE_CMD_ID)
+    RET=EKI_SetInt("RosState","RobotState/Status/@Seq",ros_state_seq)
+    RET=EKI_Send("RosState","RobotState")
+  ENDIF
+END

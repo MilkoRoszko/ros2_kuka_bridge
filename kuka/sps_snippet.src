@@ -1,0 +1,16 @@
+; =====================================================================
+; Paste these two calls into KRC:\R1\System\sps.sub (Expert user group).
+; Do NOT replace the whole file - only add the lines marked with >>>.
+; =====================================================================
+
+;FOLD USER INIT
+  ; Make your modifications here
+  ros_state_init()            ; >>> add this line
+;ENDFOLD (USER INIT)
+
+; ... further down, inside the LOOP ...
+
+;FOLD USER PLC
+  ; Make your modifications here
+  ros_state_cycle()           ; >>> add this line
+;ENDFOLD (USER PLC)

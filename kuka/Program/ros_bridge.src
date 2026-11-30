@@ -1,0 +1,286 @@
+&ACCESS RVP
+&REL 1
+&PARAM EDITMASK = *
+&PARAM TEMPLATE = C:\KRC\Roboter\Template\vorgabe
+&PARAM DISKPATH = KRC:\R1\Program\RosBridge
+DEF ros_bridge( )
+;=====================================================================
+; KUKA Agilus <-> ROS 2 bridge - command executor (robot interpreter)
+;
+; Channel : RosCmd   (EthernetKRL\RosCmd.xml, KRC = TCP server :54601)
+; Receives: <RobotCommand> records, executes them one by one (FIFO)
+; Sends   : <RobotAck><Id/><Status/></RobotAck>
+;             Status  1 = accepted (motion starts)
+;                     2 = done
+;                    -1 = rejected (invalid data / outside limits)
+;                    -2 = aborted
+;
+; Flags (must match the XML files):
+;   $FLAG[40] RosState connected (ALIVE)    - set by EKI
+;   $FLAG[41] RosState: override received   - set by EKI
+;   $FLAG[42] RosState: abort received      - set by EKI
+;   $FLAG[50] RosCmd connected (ALIVE)      - set by EKI
+;   $FLAG[51] RosCmd: command received      - set by EKI
+; Interrupt priority 91 is used for the abort handler.
+;
+; Command types:
+;   1 = PTP to axis target   (Vel = % of max axis speed)
+;   2 = PTP to Cartesian pose (Vel = % of max axis speed)
+;   3 = LIN to Cartesian pose (Vel = mm/s)
+;
+; Test in T1 first, with low override.
+;=====================================================================
+;FOLD Declaration
+  DECL EKI_STATUS RET
+;ENDFOLD (Declaration)
+;FOLD INI
+  ;FOLD BASISTECH INI
+  BAS (#INITMOV,0 )
+  ;ENDFOLD (BASISTECH INI)
+  ;FOLD USER INI
+    ;Make your modifications here
+
+  ;ENDFOLD (USER INI)
+;ENDFOLD (INI)
+
+  ROS_CMD_BUSY=FALSE
+  ROS_ACTIVE_CMD_ID=0
+  ros_cmd_was_conn=FALSE
+  ros_aborted=FALSE
+  $FLAG[42]=FALSE
+  $FLAG[51]=FALSE
+
+  ; BCO run without moving the robot
+  PTP $AXIS_ACT
+
+  RET=EKI_Init("RosCmd")
+  RET=EKI_Open("RosCmd")
+
+  LOOP
+    IF $FLAG[42] THEN
+      ; abort received while idle -> drop queued commands
+      ros_drop_queue()
+    ENDIF
+
+    IF NOT $FLAG[50] THEN
+      ros_handle_disconnect()
+      WAIT SEC 0.1
+    ELSE
+      ros_cmd_was_conn=TRUE
+      $FLAG[51]=FALSE
+      RET=EKI_CheckBuffer("RosCmd","RobotCommand/Id")
+      IF RET.Buff>0 THEN
+        ros_process_command()
+      ELSE
+        WAIT FOR $FLAG[51] OR $FLAG[42] OR NOT $FLAG[50]
+      ENDIF
+    ENDIF
+  ENDLOOP
+END
+
+;---------------------------------------------------------------------
+; Reads exactly one record from the EKI memory. ALL elements are read
+; every time, otherwise the per-element FIFOs would get out of sync.
+;---------------------------------------------------------------------
+DEF ros_process_command()
+  DECL EKI_STATUS RET
+  INT cmd_id, i
+  REAL ax[6]
+  BOOL valid
+
+  INTERRUPT DECL 91 WHEN $FLAG[42]==TRUE DO ros_on_abort()
+
+  cmd_id=0
+  ros_cmd_type=0
+  ros_cmd_vel=0.0
+  ros_cmd_tool=0
+  ros_cmd_base=0
+  FOR i=1 TO 6
+    ax[i]=0.0
+  ENDFOR
+  ros_cmd_frame={X 0.0,Y 0.0,Z 0.0,A 0.0,B 0.0,C 0.0}
+
+  RET=EKI_GetInt("RosCmd","RobotCommand/Id",cmd_id)
+  RET=EKI_GetInt("RosCmd","RobotCommand/Type",ros_cmd_type)
+  RET=EKI_GetReal("RosCmd","RobotCommand/Vel",ros_cmd_vel)
+  RET=EKI_GetInt("RosCmd","RobotCommand/Tool",ros_cmd_tool)
+  RET=EKI_GetInt("RosCmd","RobotCommand/Base",ros_cmd_base)
+  RET=EKI_GetReal("RosCmd","RobotCommand/Axis/@A1",ax[1])
+  RET=EKI_GetReal("RosCmd","RobotCommand/Axis/@A2",ax[2])
+  RET=EKI_GetReal("RosCmd","RobotCommand/Axis/@A3",ax[3])
+  RET=EKI_GetReal("RosCmd","RobotCommand/Axis/@A4",ax[4])
+  RET=EKI_GetReal("RosCmd","RobotCommand/Axis/@A5",ax[5])
+  RET=EKI_GetReal("RosCmd","RobotCommand/Axis/@A6",ax[6])
+  RET=EKI_GetFrame("RosCmd","RobotCommand/Pos",ros_cmd_frame)
+
+  ;--- validation ----------------------------------------------------
+  valid=TRUE
+  IF ros_cmd_vel<=0.0 THEN
+    valid=FALSE
+  ENDIF
+  IF (ros_cmd_tool<0) OR (ros_cmd_tool>16) THEN
+    valid=FALSE
+  ENDIF
+  IF (ros_cmd_base<0) OR (ros_cmd_base>32) THEN
+    valid=FALSE
+  ENDIF
+  IF (ros_cmd_type<1) OR (ros_cmd_type>3) THEN
+    valid=FALSE
+  ENDIF
+  IF ros_cmd_type==1 THEN
+    FOR i=1 TO 6
+      IF (ax[i]<$SOFTN_END[i]) OR (ax[i]>$SOFTP_END[i]) THEN
+        valid=FALSE
+      ENDIF
+    ENDFOR
+  ENDIF
+  ; reachability of Cartesian targets (types 2, 3) is checked by the controller
+
+  IF NOT valid THEN
+    ros_send_ack(cmd_id,-1)
+    RETURN
+  ENDIF
+
+  ros_cmd_axis.A1=ax[1]
+  ros_cmd_axis.A2=ax[2]
+  ros_cmd_axis.A3=ax[3]
+  ros_cmd_axis.A4=ax[4]
+  ros_cmd_axis.A5=ax[5]
+  ros_cmd_axis.A6=ax[6]
+
+  ;--- execution -----------------------------------------------------
+  ROS_ACTIVE_CMD_ID=cmd_id
+  ROS_CMD_BUSY=TRUE
+  ros_aborted=FALSE
+  ros_send_ack(cmd_id,1)
+
+  IF $FLAG[42] THEN
+    ; abort arrived before the motion started
+    $FLAG[42]=FALSE
+    ros_aborted=TRUE
+  ELSE
+    INTERRUPT ON 91
+    ros_execute_motion()
+    ; RESUME in ros_on_abort() continues here
+    INTERRUPT OFF 91
+  ENDIF
+
+  ROS_CMD_BUSY=FALSE
+  IF ros_aborted THEN
+    ros_send_ack(cmd_id,-2)
+    ros_drop_queue()
+  ELSE
+    ros_send_ack(cmd_id,2)
+  ENDIF
+END
+
+;---------------------------------------------------------------------
+; Executes the motion stored in ros_cmd_*. Must end with an advance
+; run stop so that RESUME in the abort handler is allowed.
+;---------------------------------------------------------------------
+DEF ros_execute_motion()
+  DECL E6AXIS tgt_axis
+  DECL E6POS tgt_pos
+  REAL v
+
+  SWITCH ros_cmd_type
+    CASE 1
+      ros_set_ptp_speed()
+      tgt_axis=$AXIS_ACT
+      tgt_axis.A1=ros_cmd_axis.A1
+      tgt_axis.A2=ros_cmd_axis.A2
+      tgt_axis.A3=ros_cmd_axis.A3
+      tgt_axis.A4=ros_cmd_axis.A4
+      tgt_axis.A5=ros_cmd_axis.A5
+      tgt_axis.A6=ros_cmd_axis.A6
+      PTP tgt_axis
+
+    CASE 2
+      ros_apply_tool_base()
+      ros_set_ptp_speed()
+      tgt_pos=$POS_ACT
+      tgt_pos.X=ros_cmd_frame.X
+      tgt_pos.Y=ros_cmd_frame.Y
+      tgt_pos.Z=ros_cmd_frame.Z
+      tgt_pos.A=ros_cmd_frame.A
+      tgt_pos.B=ros_cmd_frame.B
+      tgt_pos.C=ros_cmd_frame.C
+      PTP tgt_pos
+
+    CASE 3
+      ros_apply_tool_base()
+      v=ros_cmd_vel/1000.0
+      IF v>ROS_MAX_LIN_VEL THEN
+        v=ROS_MAX_LIN_VEL
+      ENDIF
+      $VEL.CP=v
+      tgt_pos=$POS_ACT
+      tgt_pos.X=ros_cmd_frame.X
+      tgt_pos.Y=ros_cmd_frame.Y
+      tgt_pos.Z=ros_cmd_frame.Z
+      tgt_pos.A=ros_cmd_frame.A
+      tgt_pos.B=ros_cmd_frame.B
+      tgt_pos.C=ros_cmd_frame.C
+      LIN tgt_pos
+  ENDSWITCH
+
+  WAIT SEC 0
+END
+
+DEF ros_set_ptp_speed()
+  INT i
+  REAL v
+  v=ros_cmd_vel
+  IF v>ROS_MAX_PTP_VEL THEN
+    v=ROS_MAX_PTP_VEL
+  ENDIF
+  IF v<1.0 THEN
+    v=1.0
+  ENDIF
+  FOR i=1 TO 6
+    $VEL_AXIS[i]=v
+    $ACC_AXIS[i]=ROS_PTP_ACC
+  ENDFOR
+END
+
+DEF ros_apply_tool_base()
+  BAS(#TOOL,ros_cmd_tool)
+  BAS(#BASE,ros_cmd_base)
+  $IPO_MODE=#BASE
+  ; let the main run catch up so $POS_ACT refers to the new tool/base
+  WAIT SEC 0
+END
+
+DEF ros_send_ack(ack_id:IN,ack_status:IN)
+  INT ack_id, ack_status
+  DECL EKI_STATUS RET
+  RET=EKI_SetInt("RosCmd","RobotAck/Id",ack_id)
+  RET=EKI_SetInt("RosCmd","RobotAck/Status",ack_status)
+  RET=EKI_Send("RosCmd","RobotAck")
+END
+
+DEF ros_drop_queue()
+  DECL EKI_STATUS RET
+  RET=EKI_ClearBuffer("RosCmd","RobotCommand")
+  $FLAG[51]=FALSE
+  $FLAG[42]=FALSE
+END
+
+DEF ros_handle_disconnect()
+  DECL EKI_STATUS RET
+  IF ros_cmd_was_conn THEN
+    ; never execute commands that arrived before the link was lost
+    RET=EKI_ClearBuffer("RosCmd","RobotCommand")
+    $FLAG[51]=FALSE
+    ; server mode: listen for the next client
+    RET=EKI_Open("RosCmd")
+    ros_cmd_was_conn=FALSE
+  ENDIF
+END
+
+DEF ros_on_abort()
+  BRAKE
+  $FLAG[42]=FALSE
+  ros_aborted=TRUE
+  RESUME
+END

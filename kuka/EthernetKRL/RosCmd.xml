@@ -1,0 +1,39 @@
+<ETHERNETKRL>
+	<CONFIGURATION>
+		<EXTERNAL>
+			<TYPE>Client</TYPE>
+		</EXTERNAL>
+		<INTERNAL>
+			<ENVIRONMENT>Program</ENVIRONMENT>
+			<BUFFERING Mode="FIFO" Limit="16"/>
+			<ALIVE Set_Flag="50"/>
+			<IP>172.31.1.147</IP>
+			<PORT>54601</PORT>
+			<PROTOCOL>TCP</PROTOCOL>
+			<MESSAGES Logging="error" Display="disabled"/>
+		</INTERNAL>
+	</CONFIGURATION>
+	<RECEIVE>
+		<XML>
+			<ELEMENT Tag="RobotCommand/Id" Type="INT"/>
+			<ELEMENT Tag="RobotCommand/Type" Type="INT"/>
+			<ELEMENT Tag="RobotCommand/Vel" Type="REAL"/>
+			<ELEMENT Tag="RobotCommand/Tool" Type="INT"/>
+			<ELEMENT Tag="RobotCommand/Base" Type="INT"/>
+			<ELEMENT Tag="RobotCommand/Axis/@A1" Type="REAL"/>
+			<ELEMENT Tag="RobotCommand/Axis/@A2" Type="REAL"/>
+			<ELEMENT Tag="RobotCommand/Axis/@A3" Type="REAL"/>
+			<ELEMENT Tag="RobotCommand/Axis/@A4" Type="REAL"/>
+			<ELEMENT Tag="RobotCommand/Axis/@A5" Type="REAL"/>
+			<ELEMENT Tag="RobotCommand/Axis/@A6" Type="REAL"/>
+			<ELEMENT Tag="RobotCommand/Pos" Type="FRAME"/>
+			<ELEMENT Tag="RobotCommand" Set_Flag="51"/>
+		</XML>
+	</RECEIVE>
+	<SEND>
+		<XML>
+			<ELEMENT Tag="RobotAck/Id"/>
+			<ELEMENT Tag="RobotAck/Status"/>
+		</XML>
+	</SEND>
+</ETHERNETKRL>
