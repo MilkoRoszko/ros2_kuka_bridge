@@ -1,6 +1,7 @@
 #include "gui_app.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -22,11 +23,15 @@ const ImVec4 kYellow(0.95f, 0.80f, 0.25f, 1.0f);
 const ImVec4 kRed(0.95f, 0.30f, 0.30f, 1.0f);
 const ImVec4 kGrey(0.60f, 0.60f, 0.60f, 1.0f);
 
-void placeWindow(float x, float y, float w, float h) {
-  const ImGuiViewport* vp = ImGui::GetMainViewport();
-  ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + x * vp->WorkSize.x, vp->WorkPos.y + y * vp->WorkSize.y),
-                          ImGuiCond_FirstUseEver);
-  ImGui::SetNextWindowSize(ImVec2(w * vp->WorkSize.x, h * vp->WorkSize.y), ImGuiCond_FirstUseEver);
+// Fixed panel inside the main window: bordered child with a title line.
+// EndChild() must always be called, whatever BeginChild() returned.
+template <typename Body>
+void panel(const char* title, const ImVec2& size, Body&& body) {
+  if (ImGui::BeginChild(title, size, ImGuiChildFlags_Borders)) {
+    ImGui::SeparatorText(title);
+    body();
+  }
+  ImGui::EndChild();
 }
 
 ImVec4 channelColor(ChannelState s) {
@@ -149,18 +154,76 @@ void GuiApp::stopSimulator() {
 #endif
 
 // -------------------------------------------------------------------- frame
+//
+// One borderless window fills the whole work area (below the main menu bar).
+// Every panel is a BeginChild() inside it, laid out like this:
+//
+//   +------------+-----------------+-----------------+
+//   | Connection |                 | Commands        |
+//   +------------+     Motion      |                 |
+//   | Robot state|                 +-----------------+
+//   +------------+-----------------+ ROS 2           |
+//   | Log                          |                 |
+//   +------------------------------+-----------------+
 
 void GuiApp::draw() {
   handleShortcuts();
   drawMenuBar();
-  drawConnectionWindow();
-  drawStateWindow();
-  drawMotionWindow();
-  drawCommandsWindow();
-  drawLogWindow();
+
+  const ImGuiViewport* vp = ImGui::GetMainViewport();
+  ImGui::SetNextWindowPos(vp->WorkPos);
+  ImGui::SetNextWindowSize(vp->WorkSize);
+  constexpr ImGuiWindowFlags kHostFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                                          ImGuiWindowFlags_NoSavedSettings |
+                                          ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNavFocus;
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+  const bool host_visible = ImGui::Begin("##kuka_main", nullptr, kHostFlags);
+  ImGui::PopStyleVar(2);
+
+  if (host_visible) {
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float sx = style.ItemSpacing.x;
+    const float sy = style.ItemSpacing.y;
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+
+    // Three columns separated by two gaps; two rows (panels + log) separated by one gap.
+    const float cols_w = std::max(avail.x - 2.0f * sx, 300.0f);
+    const float rows_h = std::max(avail.y - sy, 200.0f);
+    const float w_left = std::floor(cols_w * 0.28f);
+    const float w_mid = std::floor(cols_w * 0.36f);
+    const float w_right = cols_w - w_left - w_mid;
+    const float h_top = std::floor(rows_h * 0.74f);
+    const float h_log = rows_h - h_top;
+
+    // --- left + middle block, log underneath ---
+    ImGui::BeginGroup();
+    {
+      const float h_conn = std::floor((h_top - sy) * (0.34f / 0.74f));
+      ImGui::BeginGroup();
+      panel("Connection", ImVec2(w_left, h_conn), [this] { drawConnectionWindow(); });
+      panel("Robot state", ImVec2(w_left, h_top - sy - h_conn), [this] { drawStateWindow(); });
+      ImGui::EndGroup();
+      ImGui::SameLine();
+      panel("Motion", ImVec2(w_mid, h_top), [this] { drawMotionWindow(); });
+      panel("Log", ImVec2(w_left + sx + w_mid, h_log), [this] { drawLogWindow(); });
+    }
+    ImGui::EndGroup();
+
+    // --- right column ---
+    ImGui::SameLine();
+    ImGui::BeginGroup();
 #ifdef KUKA_BRIDGE_WITH_ROS2
-  drawRosWindow();
+    const float h_cmd = std::floor(rows_h * 0.44f);
+    panel("Commands", ImVec2(w_right, h_cmd), [this] { drawCommandsWindow(); });
+    panel("ROS 2", ImVec2(w_right, rows_h - h_cmd), [this] { drawRosWindow(); });
+#else
+    panel("Commands", ImVec2(w_right, rows_h + sy), [this] { drawCommandsWindow(); });
 #endif
+    ImGui::EndGroup();
+  }
+  ImGui::End();
+
   if (show_demo_) ImGui::ShowDemoWindow(&show_demo_);
 }
 
@@ -193,13 +256,10 @@ void GuiApp::drawMenuBar() {
 }
 
 // --------------------------------------------------------------- connection
+// The draw*Window() functions below only draw panel content; the child
+// window around them is opened and closed in draw().
 
 void GuiApp::drawConnectionWindow() {
-  placeWindow(0.00f, 0.00f, 0.28f, 0.34f);
-  if (!ImGui::Begin("Connection")) {
-    ImGui::End();
-    return;
-  }
   const bool running = client_->running();
   const ChannelState ss = client_->stateChannelState();
   const ChannelState cs = client_->commandChannelState();
@@ -253,21 +313,14 @@ void GuiApp::drawConnectionWindow() {
                       static_cast<unsigned long long>(st.rx_elements), static_cast<unsigned long long>(ct.rx_elements),
                       static_cast<unsigned long long>(st.tx_messages), static_cast<unsigned long long>(ct.tx_messages),
                       static_cast<unsigned long long>(st.parse_errors + ct.parse_errors));
-  ImGui::End();
 }
 
 // -------------------------------------------------------------------- state
 
 void GuiApp::drawStateWindow() {
-  placeWindow(0.00f, 0.34f, 0.28f, 0.40f);
-  if (!ImGui::Begin("Robot state")) {
-    ImGui::End();
-    return;
-  }
   const auto s = client_->latestState();
   if (!s) {
     ImGui::TextDisabled("no data");
-    ImGui::End();
     return;
   }
   if (!client_->isStateFresh()) ImGui::TextColored(kRed, "Data is stale - values below are old!");
@@ -308,7 +361,6 @@ void GuiApp::drawStateWindow() {
     }
     ImGui::EndTable();
   }
-  ImGui::End();
 }
 
 // ------------------------------------------------------------------- motion
@@ -334,11 +386,6 @@ void GuiApp::drawAbortButton() {
 }
 
 void GuiApp::drawMotionWindow() {
-  placeWindow(0.28f, 0.00f, 0.36f, 0.74f);
-  if (!ImGui::Begin("Motion")) {
-    ImGui::End();
-    return;
-  }
   drawAbortButton();
 
   ImGui::Checkbox("Arm motion commands", &motion_armed_);
@@ -469,17 +516,11 @@ void GuiApp::drawMotionWindow() {
     reportSend(client_->moveCartLin(target, static_cast<double>(lin_velocity_), tool_, base_), "LIN");
   }
   ImGui::EndDisabled();
-  ImGui::End();
 }
 
 // ----------------------------------------------------------------- commands
 
 void GuiApp::drawCommandsWindow() {
-  placeWindow(0.64f, 0.00f, 0.36f, 0.44f);
-  if (!ImGui::Begin("Commands")) {
-    ImGui::End();
-    return;
-  }
   ImGui::Text("In flight: %zu / %d", client_->inflightCount(), config_.max_inflight_commands);
   const auto records = client_->recentCommands(100);
   const auto now = std::chrono::steady_clock::now();
@@ -511,7 +552,6 @@ void GuiApp::drawCommandsWindow() {
     }
     ImGui::EndTable();
   }
-  ImGui::End();
 }
 
 // ---------------------------------------------------------------------- log
@@ -523,11 +563,6 @@ void GuiApp::addLog(LogLevel level, const std::string& text) {
 }
 
 void GuiApp::drawLogWindow() {
-  placeWindow(0.00f, 0.74f, 0.64f, 0.26f);
-  if (!ImGui::Begin("Log")) {
-    ImGui::End();
-    return;
-  }
   ImGui::SetNextItemWidth(100);
   ImGui::Combo("Level", &log_min_level_, "Debug\0Info\0Warn\0Error\0");
   ImGui::SameLine();
@@ -554,21 +589,14 @@ void GuiApp::drawLogWindow() {
   }
   if (log_autoscroll_ && ImGui::GetScrollY() >= ImGui::GetScrollMaxY()) ImGui::SetScrollHereY(1.0f);
   ImGui::EndChild();
-  ImGui::End();
 }
 
 // ---------------------------------------------------------------------- ROS
 
 #ifdef KUKA_BRIDGE_WITH_ROS2
 void GuiApp::drawRosWindow() {
-  placeWindow(0.64f, 0.44f, 0.36f, 0.56f);
-  if (!ImGui::Begin("ROS 2")) {
-    ImGui::End();
-    return;
-  }
   if (!ros_node_) {
     ImGui::TextDisabled("ROS 2 node not running");
-    ImGui::End();
     return;
   }
   ImGui::Text("Node: %s", ros_node_->get_fully_qualified_name());
@@ -588,7 +616,6 @@ void GuiApp::drawRosWindow() {
   ImGui::BulletText("sub %s/override  (std_msgs/Int32)", ns.c_str());
   ImGui::BulletText("srv %s/abort  (std_srvs/Trigger)", ns.c_str());
   ImGui::BulletText("srv %s/enable_motion  (std_srvs/SetBool)", ns.c_str());
-  ImGui::End();
 }
 #endif
 

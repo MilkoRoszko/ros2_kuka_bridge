@@ -96,7 +96,14 @@ GLOBAL DEF ros_state_cycle()
       ros_state_seq=0
     ENDIF
 
-    RET=EKI_SetFrame("RosState","RobotState/Pos",pos)
+    ; Pos is declared as six attributes in RosState.xml, so it is written
+    ; attribute by attribute (EKI_SetFrame needs a single "RobotState/Pos" element)
+    RET=EKI_SetReal("RosState","RobotState/Pos/@X",pos.X)
+    RET=EKI_SetReal("RosState","RobotState/Pos/@Y",pos.Y)
+    RET=EKI_SetReal("RosState","RobotState/Pos/@Z",pos.Z)
+    RET=EKI_SetReal("RosState","RobotState/Pos/@A",pos.A)
+    RET=EKI_SetReal("RosState","RobotState/Pos/@B",pos.B)
+    RET=EKI_SetReal("RosState","RobotState/Pos/@C",pos.C)
     RET=EKI_SetReal("RosState","RobotState/Axis/@A1",$AXIS_ACT.A1)
     RET=EKI_SetReal("RosState","RobotState/Axis/@A2",$AXIS_ACT.A2)
     RET=EKI_SetReal("RosState","RobotState/Axis/@A3",$AXIS_ACT.A3)

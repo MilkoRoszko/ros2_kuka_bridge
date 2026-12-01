@@ -7,7 +7,7 @@
 kuka_bridge:
   ros__parameters:
     # --- connection: must match kuka/EthernetKRL/RosState.xml and RosCmd.xml ---
-    robot_ip: "172.31.1.147"       # KLI address of the KRC 4 (use 127.0.0.1 for the simulator)
+    robot_ip: "172.31.1.147"       # TODO on site: KLI address of the KRC 4 (Start-up > Network configuration); 127.0.0.1 = simulator
     state_port: 54600              # RosState.xml <INTERNAL><PORT>
     command_port: 54601            # RosCmd.xml   <INTERNAL><PORT>
     connect_timeout_ms: 2000
@@ -15,12 +15,12 @@ kuka_bridge:
     state_timeout_ms: 500          # no RobotState for this long = stale
 
     # --- command limits (the robot applies its own limits in ros_bridge.dat) ---
-    max_inflight_commands: 8       # EKI keeps max. 16 records per element
-    max_ptp_velocity_percent: 50.0
-    max_lin_velocity_mm_s: 250.0
-    default_ptp_velocity_percent: 10.0
-    default_lin_velocity_mm_s: 100.0
-    default_tool: 1                # TOOL_DATA[n], 0 = flange
+    max_inflight_commands: 1       # first commissioning: 1 (target 8; EKI keeps max. 16 records per element)
+    max_ptp_velocity_percent: 20.0 # first commissioning (target 50.0)
+    max_lin_velocity_mm_s: 100.0   # first commissioning (target 250.0)
+    default_ptp_velocity_percent: 5.0  # first commissioning (target 10.0)
+    default_lin_velocity_mm_s: 50.0    # first commissioning (target 100.0)
+    default_tool: 0                # TOOL_DATA[n], 0 = flange; set your calibrated tool after commissioning
     default_base: 0                # BASE_DATA[n], 0 = world
 
     # --- ROS 2 ---
