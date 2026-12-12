@@ -33,7 +33,7 @@ END
 
 GLOBAL DEF ros_state_cycle()
   DECL EKI_STATUS RET
-  DECL FRAME pos
+  DECL FRAME act_pos
   INT mode, ov
 
   ;--- connection supervision ($FLAG[40] = ALIVE) ---------------------
@@ -73,9 +73,9 @@ GLOBAL DEF ros_state_cycle()
       RET=EKI_ClearBuffer("RosState","RobotControl/Abort")
     ENDIF
 
-    pos={X 0.0,Y 0.0,Z 0.0,A 0.0,B 0.0,C 0.0}
+    act_pos={X 0.0,Y 0.0,Z 0.0,A 0.0,B 0.0,C 0.0}
     IF VARSTATE("$POS_ACT")==#INITIALIZED THEN
-      pos=$POS_ACT
+      act_pos=$POS_ACT
     ENDIF
 
     SWITCH $MODE_OP
@@ -98,12 +98,12 @@ GLOBAL DEF ros_state_cycle()
 
     ; Pos is declared as six attributes in RosState.xml, so it is written
     ; attribute by attribute (EKI_SetFrame needs a single "RobotState/Pos" element)
-    RET=EKI_SetReal("RosState","RobotState/Pos/@X",pos.X)
-    RET=EKI_SetReal("RosState","RobotState/Pos/@Y",pos.Y)
-    RET=EKI_SetReal("RosState","RobotState/Pos/@Z",pos.Z)
-    RET=EKI_SetReal("RosState","RobotState/Pos/@A",pos.A)
-    RET=EKI_SetReal("RosState","RobotState/Pos/@B",pos.B)
-    RET=EKI_SetReal("RosState","RobotState/Pos/@C",pos.C)
+    RET=EKI_SetReal("RosState","RobotState/Pos/@X",act_pos.X)
+    RET=EKI_SetReal("RosState","RobotState/Pos/@Y",act_pos.Y)
+    RET=EKI_SetReal("RosState","RobotState/Pos/@Z",act_pos.Z)
+    RET=EKI_SetReal("RosState","RobotState/Pos/@A",act_pos.A)
+    RET=EKI_SetReal("RosState","RobotState/Pos/@B",act_pos.B)
+    RET=EKI_SetReal("RosState","RobotState/Pos/@C",act_pos.C)
     RET=EKI_SetReal("RosState","RobotState/Axis/@A1",$AXIS_ACT.A1)
     RET=EKI_SetReal("RosState","RobotState/Axis/@A2",$AXIS_ACT.A2)
     RET=EKI_SetReal("RosState","RobotState/Axis/@A3",$AXIS_ACT.A3)

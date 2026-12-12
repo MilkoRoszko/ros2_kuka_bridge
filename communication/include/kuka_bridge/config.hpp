@@ -12,7 +12,7 @@ namespace kuka_bridge {
 
 struct BridgeConfig {
   // --- connection (must match kuka/EthernetKRL/*.xml) ---
-  std::string robot_ip = "172.31.1.147";
+  std::string robot_ip = "192.168.1.51";
   int state_port = 54600;
   int command_port = 54601;
   int connect_timeout_ms = 2000;
