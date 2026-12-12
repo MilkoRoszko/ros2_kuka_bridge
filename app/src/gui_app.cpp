@@ -408,12 +408,7 @@ void GuiApp::drawMotionWindow() {
   }
 
   const bool can_move = motionAllowed();
-  // Jog targets are "last reported position + step". If the state stream has
-  // stopped (channel still open), that position may be outdated and the robot
-  // would move further than one step - so jogging needs a fresh state.
-  const bool state_fresh = client_->isStateFresh();
-  const bool can_jog = can_move && state.has_value() && state_fresh && client_->inflightCount() == 0;
-  if (can_move && !state_fresh) ImGui::TextColored(kYellow, "Robot state is stale - jog locked");
+  const bool can_jog = can_move && state.has_value() && client_->inflightCount() == 0;
 
   // --- axis target ---
   ImGui::SeparatorText("Axis target (PTP)");

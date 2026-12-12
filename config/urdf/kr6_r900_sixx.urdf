@@ -1,0 +1,176 @@
+<?xml version="1.0"?>
+<!--
+  KUKA KR 6 R900 sixx (KR AGILUS) - simplified visual model for RViz.
+
+  Kinematic chain (joint origins, axes, limits) copied from the ROS-Industrial
+  kuka_experimental package (kuka_kr6_support/urdf/kr6r900sixx_macro.xacro),
+  so that joint values are exactly the KUKA axis values A1..A6 (in rad).
+  The geometry is made of simple primitives (no meshes needed).
+
+  Frames:
+    base_link / base : robot base, equal to KUKA $ROBROOT
+    flange           : KUKA $FLANGE (x out of the flange), = $POS_ACT with $TOOL=$NULLFRAME
+    tool0            : ROS-Industrial tool frame (z out of the flange)
+
+  The C++ kinematics (communication/src/kinematics.cpp) is tested against this
+  file - keep both in sync.
+-->
+<robot name="kuka_kr6_r900_sixx">
+
+  <material name="kuka_orange"><color rgba="0.96 0.47 0.0 1.0"/></material>
+  <material name="kuka_black"><color rgba="0.12 0.12 0.12 1.0"/></material>
+  <material name="kuka_grey"><color rgba="0.55 0.55 0.55 1.0"/></material>
+
+  <!-- ============================================================ links -->
+  <link name="base_link">
+    <visual>
+      <origin xyz="0 0 0.01" rpy="0 0 0"/>
+      <geometry><box size="0.26 0.26 0.02"/></geometry>
+      <material name="kuka_black"/>
+    </visual>
+    <visual>
+      <origin xyz="0 0 0.11" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.09" length="0.18"/></geometry>
+      <material name="kuka_black"/>
+    </visual>
+  </link>
+
+  <link name="link_1">
+    <visual>
+      <origin xyz="0 0 -0.1" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.085" length="0.2"/></geometry>
+      <material name="kuka_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="0.025 0 0" rpy="1.5707963 0 0"/>
+      <geometry><cylinder radius="0.07" length="0.2"/></geometry>
+      <material name="kuka_orange"/>
+    </visual>
+  </link>
+
+  <link name="link_2">
+    <visual>
+      <origin xyz="0.2275 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.455 0.075 0.1"/></geometry>
+      <material name="kuka_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="0.455 0 0" rpy="1.5707963 0 0"/>
+      <geometry><cylinder radius="0.06" length="0.16"/></geometry>
+      <material name="kuka_orange"/>
+    </visual>
+  </link>
+
+  <link name="link_3">
+    <visual>
+      <origin xyz="0.03 0 0.02" rpy="0 0 0"/>
+      <geometry><box size="0.16 0.12 0.11"/></geometry>
+      <material name="kuka_orange"/>
+    </visual>
+  </link>
+
+  <link name="link_4">
+    <visual>
+      <origin xyz="0.22 0 0" rpy="0 1.5707963 0"/>
+      <geometry><cylinder radius="0.042" length="0.30"/></geometry>
+      <material name="kuka_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="0.40 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.06 0.1 0.07"/></geometry>
+      <material name="kuka_orange"/>
+    </visual>
+  </link>
+
+  <link name="link_5">
+    <visual>
+      <origin xyz="0 0 0" rpy="1.5707963 0 0"/>
+      <geometry><cylinder radius="0.038" length="0.085"/></geometry>
+      <material name="kuka_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="0.04 0 0" rpy="0 1.5707963 0"/>
+      <geometry><cylinder radius="0.033" length="0.07"/></geometry>
+      <material name="kuka_orange"/>
+    </visual>
+  </link>
+
+  <link name="link_6">
+    <visual>
+      <origin xyz="-0.005 0 0" rpy="0 1.5707963 0"/>
+      <geometry><cylinder radius="0.032" length="0.01"/></geometry>
+      <material name="kuka_grey"/>
+    </visual>
+  </link>
+
+  <link name="base"/>
+  <link name="flange"/>
+  <link name="tool0"/>
+
+  <!-- =========================================================== joints -->
+  <joint name="joint_a1" type="revolute">
+    <origin xyz="0 0 0.400" rpy="0 0 0"/>
+    <parent link="base_link"/>
+    <child link="link_1"/>
+    <axis xyz="0 0 -1"/>
+    <limit lower="-2.9670597283903604" upper="2.9670597283903604" effort="0" velocity="6.283185307179586"/>
+  </joint>
+
+  <joint name="joint_a2" type="revolute">
+    <origin xyz="0.025 0 0" rpy="0 0 0"/>
+    <parent link="link_1"/>
+    <child link="link_2"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-3.3161255787892263" upper="0.7853981633974483" effort="0" velocity="5.235987755982989"/>
+  </joint>
+
+  <joint name="joint_a3" type="revolute">
+    <origin xyz="0.455 0 0" rpy="0 0 0"/>
+    <parent link="link_2"/>
+    <child link="link_3"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.0943951023931953" upper="2.722713633111154" effort="0" velocity="6.283185307179586"/>
+  </joint>
+
+  <joint name="joint_a4" type="revolute">
+    <origin xyz="0 0 0.035" rpy="0 0 0"/>
+    <parent link="link_3"/>
+    <child link="link_4"/>
+    <axis xyz="-1 0 0"/>
+    <limit lower="-3.2288591161895095" upper="3.2288591161895095" effort="0" velocity="6.649704450098396"/>
+  </joint>
+
+  <joint name="joint_a5" type="revolute">
+    <origin xyz="0.420 0 0" rpy="0 0 0"/>
+    <parent link="link_4"/>
+    <child link="link_5"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.0943951023931953" upper="2.0943951023931953" effort="0" velocity="6.771877497737998"/>
+  </joint>
+
+  <joint name="joint_a6" type="revolute">
+    <origin xyz="0.080 0 0" rpy="0 0 0"/>
+    <parent link="link_5"/>
+    <child link="link_6"/>
+    <axis xyz="-1 0 0"/>
+    <limit lower="-6.1086523819801535" upper="6.1086523819801535" effort="0" velocity="10.733774899765127"/>
+  </joint>
+
+  <joint name="base_link-base" type="fixed">
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <parent link="base_link"/>
+    <child link="base"/>
+  </joint>
+
+  <joint name="joint_a6-flange" type="fixed">
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <parent link="link_6"/>
+    <child link="flange"/>
+  </joint>
+
+  <joint name="flange-tool0" type="fixed">
+    <origin xyz="0 0 0" rpy="0 1.5707963267948966 0"/>
+    <parent link="flange"/>
+    <child link="tool0"/>
+  </joint>
+</robot>
