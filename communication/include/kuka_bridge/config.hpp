@@ -12,7 +12,7 @@ namespace kuka_bridge {
 
 struct BridgeConfig {
   // --- connection (must match kuka/EthernetKRL/*.xml) ---
-  std::string robot_ip = "172.31.1.147";
+  std::string robot_ip = "192.168.1.51";
   int state_port = 54600;
   int command_port = 54601;
   int connect_timeout_ms = 2000;
@@ -27,6 +27,15 @@ struct BridgeConfig {
   double default_lin_velocity_mm_s = 100.0;
   int default_tool = 1;
   int default_base = 0;
+
+  // --- continuous motion (approximation, C_DIS) ---
+  // Approximation needs max_inflight_commands >= 2: the robot can only finish
+  // an approximated motion once the next command has been planned.
+  double max_approx_mm = 50.0;      // larger values are clamped (robot: ROS_MAX_APO)
+  double default_approx_mm = 10.0;  // used for sequences (every point except the last)
+  // A sequence (GUI waypoints, ~/joint_trajectory, ~/pose_path) is streamed
+  // from a PC-side queue, so it may be longer than the EKI memory.
+  int max_sequence_length = 500;
 
   // --- ROS 2 ---
   std::vector<std::string> joint_names{"joint_a1", "joint_a2", "joint_a3",

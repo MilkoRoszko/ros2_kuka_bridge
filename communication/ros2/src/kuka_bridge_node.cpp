@@ -1,9 +1,11 @@
 #include "kuka_bridge/kuka_bridge_node.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <functional>
+#include <optional>
 
 #include "kuka_bridge/kuka_math.hpp"
 
@@ -35,6 +37,7 @@ KukaBridgeNode::KukaBridgeNode(const rclcpp::NodeOptions& options, std::shared_p
   lin_velocity_ = cfg.default_lin_velocity_mm_s;
   tool_ = cfg.default_tool;
   base_ = cfg.default_base;
+  approx_mm_ = cfg.default_approx_mm;
 
   // --- outputs used from client threads ---
   outputs_ = std::make_shared<Outputs>();
@@ -58,6 +61,12 @@ KukaBridgeNode::KukaBridgeNode(const rclcpp::NodeOptions& options, std::shared_p
   pose_ptp_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
       "~/pose_command_ptp", rclcpp::QoS(10),
       [this](const geometry_msgs::msg::PoseStamped::ConstSharedPtr msg) { onPoseCommand(msg, false); });
+  trajectory_sub_ = create_subscription<trajectory_msgs::msg::JointTrajectory>(
+      "~/joint_trajectory", rclcpp::QoS(10),
+      [this](const trajectory_msgs::msg::JointTrajectory::ConstSharedPtr msg) { onJointTrajectory(msg); });
+  pose_path_sub_ = create_subscription<geometry_msgs::msg::PoseArray>(
+      "~/pose_path", rclcpp::QoS(10),
+      [this](const geometry_msgs::msg::PoseArray::ConstSharedPtr msg) { onPosePath(msg); });
   override_sub_ = create_subscription<std_msgs::msg::Int32>(
       "~/override", rclcpp::QoS(10), [this](const std_msgs::msg::Int32::ConstSharedPtr msg) {
         std::string err;
@@ -123,6 +132,10 @@ BridgeConfig KukaBridgeNode::declareParameters(const BridgeConfig& d) {
   c.default_lin_velocity_mm_s = declare_parameter<double>("default_lin_velocity_mm_s", d.default_lin_velocity_mm_s);
   c.default_tool = static_cast<int>(declare_parameter<int64_t>("default_tool", d.default_tool));
   c.default_base = static_cast<int>(declare_parameter<int64_t>("default_base", d.default_base));
+  c.max_approx_mm = declare_parameter<double>("max_approx_mm", d.max_approx_mm);
+  c.default_approx_mm = declare_parameter<double>("default_approx_mm", d.default_approx_mm);
+  c.max_sequence_length =
+      static_cast<int>(declare_parameter<int64_t>("max_sequence_length", d.max_sequence_length));
   c.joint_names = declare_parameter<std::vector<std::string>>("joint_names", d.joint_names);
   c.base_frame_id = declare_parameter<std::string>("base_frame_id", d.base_frame_id);
   c.accept_motion_commands = declare_parameter<bool>("accept_motion_commands", d.accept_motion_commands);
@@ -150,6 +163,12 @@ rcl_interfaces::msg::SetParametersResult KukaBridgeNode::onSetParameters(
       if (v <= 0.0 || v > limits.max_lin_velocity_mm_s) {
         result.successful = false;
         result.reason = "default_lin_velocity_mm_s must be in (0, max_lin_velocity_mm_s]";
+      }
+    } else if (n == "default_approx_mm") {
+      const double v = p.as_double();
+      if (v < 0.0 || v > limits.max_approx_mm) {
+        result.successful = false;
+        result.reason = "default_approx_mm must be in [0, max_approx_mm]";
       }
     } else if (n == "default_tool") {
       if (p.as_int() < 0 || p.as_int() > 16) {
@@ -182,6 +201,8 @@ rcl_interfaces::msg::SetParametersResult KukaBridgeNode::onSetParameters(
       ptp_velocity_ = p.as_double();
     } else if (n == "default_lin_velocity_mm_s") {
       lin_velocity_ = p.as_double();
+    } else if (n == "default_approx_mm") {
+      approx_mm_ = p.as_double();
     } else if (n == "default_tool") {
       tool_ = static_cast<int>(p.as_int());
     } else if (n == "default_base") {
@@ -246,7 +267,9 @@ void KukaBridgeNode::attachClientCallbacks() {
     if (!out) return;
     std_msgs::msg::String msg;
     msg.data = "id=" + std::to_string(r.command.id) + " type=" + toString(r.command.type) +
-               " status=" + toString(r.status) + (r.detail.empty() ? "" : " detail=\"" + r.detail + "\"");
+               " status=" + toString(r.status) +
+               (r.sequence_id != 0 ? " seq=" + std::to_string(r.sequence_id) : "") +
+               (r.detail.empty() ? "" : " detail=\"" + r.detail + "\"");
     out->command_event_pub->publish(msg);
   });
 
@@ -302,7 +325,13 @@ void KukaBridgeNode::onTimer() {
     st.values.push_back(kv("active_command_id", std::to_string(state->active_command_id)));
   }
   st.values.push_back(kv("state_rate_hz", protocol::formatReal(client_->stateRateHz())));
-  st.values.push_back(kv("inflight_commands", std::to_string(client_->inflightCount())));
+  st.values.push_back(kv("inflight_commands", std::to_string(client_->onRobotCount())));
+  st.values.push_back(kv("queued_on_pc", std::to_string(client_->queuedCount())));
+  if (const auto seq = client_->lastSequence()) {
+    st.values.push_back(kv("last_sequence", std::to_string(seq->sequence_id) + ": " + std::to_string(seq->done) +
+                                                "/" + std::to_string(seq->total) + " done, " +
+                                                std::to_string(seq->failed) + " failed"));
+  }
   st.values.push_back(kv("accept_motion_commands", motion_enabled_ ? "true" : "false"));
   status_pub_->publish(st);
 }
@@ -353,35 +382,143 @@ void KukaBridgeNode::onJointCommand(const sensor_msgs::msg::JointState::ConstSha
   if (!r.ok) RCLCPP_ERROR(get_logger(), "joint_command not sent: %s", r.error.c_str());
 }
 
-void KukaBridgeNode::onPoseCommand(const geometry_msgs::msg::PoseStamped::ConstSharedPtr& msg, bool linear) {
-  if (!checkMotionAllowed(linear ? "pose_command" : "pose_command_ptp")) return;
-
-  std::string frame_id;
+bool KukaBridgeNode::checkFrameId(const std::string& frame_id, const char* what) {
+  std::string expected;
   {
     std::lock_guard<std::mutex> lock(outputs_->mutex);
-    frame_id = outputs_->base_frame_id;
+    expected = outputs_->base_frame_id;
   }
-  if (!msg->header.frame_id.empty() && msg->header.frame_id != frame_id) {
-    RCLCPP_ERROR(get_logger(), "pose frame '%s' not supported - send poses in '%s' (no TF lookup yet)",
-                 msg->header.frame_id.c_str(), frame_id.c_str());
-    return;
+  if (!frame_id.empty() && frame_id != expected) {
+    RCLCPP_ERROR(get_logger(), "%s: frame '%s' not supported - send poses in '%s' (no TF lookup yet)", what,
+                 frame_id.c_str(), expected.c_str());
+    return false;
   }
+  return true;
+}
 
+bool KukaBridgeNode::toFrame(const geometry_msgs::msg::Pose& pose, Frame& frame) {
   Pose p;
-  p.x = msg->pose.position.x;
-  p.y = msg->pose.position.y;
-  p.z = msg->pose.position.z;
-  p.q = Quaternion{msg->pose.orientation.w, msg->pose.orientation.x, msg->pose.orientation.y,
-                   msg->pose.orientation.z};
+  p.x = pose.position.x;
+  p.y = pose.position.y;
+  p.z = pose.position.z;
+  p.q = Quaternion{pose.orientation.w, pose.orientation.x, pose.orientation.y, pose.orientation.z};
   const double qn = std::sqrt(p.q.w * p.q.w + p.q.x * p.q.x + p.q.y * p.q.y + p.q.z * p.q.z);
   if (!(qn > 0.5 && qn < 1.5)) {
-    RCLCPP_ERROR(get_logger(), "pose command has an invalid quaternion (norm %.3f)", qn);
-    return;
+    RCLCPP_ERROR(get_logger(), "pose has an invalid quaternion (norm %.3f)", qn);
+    return false;
   }
-  const Frame f = poseToFrame(p);
+  frame = poseToFrame(p);
+  return true;
+}
+
+void KukaBridgeNode::onPoseCommand(const geometry_msgs::msg::PoseStamped::ConstSharedPtr& msg, bool linear) {
+  if (!checkMotionAllowed(linear ? "pose_command" : "pose_command_ptp")) return;
+  if (!checkFrameId(msg->header.frame_id, linear ? "pose_command" : "pose_command_ptp")) return;
+  Frame f;
+  if (!toFrame(msg->pose, f)) return;
   const auto r = linear ? client_->moveCartLin(f, lin_velocity_, tool_.load(), base_.load())
                         : client_->moveCartPtp(f, ptp_velocity_, tool_.load(), base_.load());
   if (!r.ok) RCLCPP_ERROR(get_logger(), "pose command not sent: %s", r.error.c_str());
+}
+
+void KukaBridgeNode::onJointTrajectory(const trajectory_msgs::msg::JointTrajectory::ConstSharedPtr& msg) {
+  if (!checkMotionAllowed("joint_trajectory")) return;
+  if (msg->points.empty()) {
+    RCLCPP_WARN(get_logger(), "joint_trajectory: no points");
+    return;
+  }
+
+  std::vector<std::string> names;
+  {
+    std::lock_guard<std::mutex> lock(outputs_->mutex);
+    names = outputs_->joint_names;
+  }
+  // column of every robot axis in the message (joint_names may be in any order)
+  std::array<std::size_t, kNumAxes> column{};
+  for (std::size_t i = 0; i < kNumAxes; ++i) {
+    if (msg->joint_names.empty()) {
+      column[i] = i;
+      continue;
+    }
+    const auto it = std::find(msg->joint_names.begin(), msg->joint_names.end(), names[i]);
+    if (it == msg->joint_names.end()) {
+      RCLCPP_ERROR(get_logger(), "joint_trajectory: missing joint '%s'", names[i].c_str());
+      return;
+    }
+    column[i] = static_cast<std::size_t>(it - msg->joint_names.begin());
+  }
+
+  // Consecutive points closer than this are skipped (MoveIt starts with the
+  // current state, a zero-length motion would only cost time).
+  constexpr double kMinStepDeg = 0.01;
+  auto same = [](const AxisArray& a, const AxisArray& b) {
+    for (std::size_t i = 0; i < kNumAxes; ++i) {
+      if (std::abs(a[i] - b[i]) > kMinStepDeg) return false;
+    }
+    return true;
+  };
+
+  std::vector<RobotCommand> commands;
+  std::optional<AxisArray> previous;
+  if (const auto state = client_->latestState(); state && client_->isStateFresh()) previous = state->axes;
+  for (std::size_t k = 0; k < msg->points.size(); ++k) {
+    const auto& pt = msg->points[k];
+    AxisArray axes{};
+    for (std::size_t i = 0; i < kNumAxes; ++i) {
+      if (column[i] >= pt.positions.size()) {
+        RCLCPP_ERROR(get_logger(), "joint_trajectory: point %zu has %zu positions", k, pt.positions.size());
+        return;
+      }
+      axes[i] = rad2deg(pt.positions[column[i]]);
+    }
+    if (previous && same(*previous, axes)) continue;
+    previous = axes;
+    RobotCommand c;
+    c.type = CommandType::PtpAxis;
+    c.velocity = ptp_velocity_;
+    c.tool = tool_.load();
+    c.base = base_.load();
+    c.axes = axes;
+    commands.push_back(c);
+  }
+  if (commands.empty()) {
+    RCLCPP_INFO(get_logger(), "joint_trajectory: robot is already at the target");
+    return;
+  }
+
+  const auto r = client_->sendSequence(std::move(commands), approx_mm_.load());
+  if (!r.ok) {
+    RCLCPP_ERROR(get_logger(), "joint_trajectory not sent: %s", r.error.c_str());
+    return;
+  }
+  RCLCPP_INFO(get_logger(), "joint_trajectory: sequence %d with %zu points (approximation %.1f mm)",
+              r.sequence_id, r.ids.size(), approx_mm_.load());
+}
+
+void KukaBridgeNode::onPosePath(const geometry_msgs::msg::PoseArray::ConstSharedPtr& msg) {
+  if (!checkMotionAllowed("pose_path")) return;
+  if (!checkFrameId(msg->header.frame_id, "pose_path")) return;
+  if (msg->poses.empty()) {
+    RCLCPP_WARN(get_logger(), "pose_path: no poses");
+    return;
+  }
+  std::vector<RobotCommand> commands;
+  for (const auto& pose : msg->poses) {
+    RobotCommand c;
+    c.type = CommandType::LinCart;
+    c.velocity = lin_velocity_;
+    c.tool = tool_.load();
+    c.base = base_.load();
+    if (!toFrame(pose, c.pose)) return;
+    commands.push_back(c);
+  }
+  const auto r = client_->sendSequence(std::move(commands), approx_mm_.load());
+  if (!r.ok) {
+    RCLCPP_ERROR(get_logger(), "pose_path not sent: %s", r.error.c_str());
+    return;
+  }
+  RCLCPP_INFO(get_logger(), "pose_path: sequence %d with %zu points (approximation %.1f mm)", r.sequence_id,
+              r.ids.size(), approx_mm_.load());
 }
 
 }  // namespace kuka_bridge

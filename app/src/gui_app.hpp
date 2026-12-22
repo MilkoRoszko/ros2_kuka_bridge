@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "kuka_bridge/config.hpp"
 #include "kuka_bridge/kuka_client.hpp"
@@ -50,11 +51,23 @@ class GuiApp {
     std::string text;
   };
 
+  // One point of the sequence panel (continuous motion).
+  struct Waypoint {
+    CommandType type = CommandType::PtpAxis;
+    AxisArray axes{};  // PtpAxis
+    Frame pose;        // PtpCart / LinCart
+    double velocity = 10.0;
+    int tool = 0;
+    int base = 0;
+  };
+
   void drawMenuBar();
   void drawConnectionWindow();
   void drawStateWindow();
   void drawMotionWindow();
   void drawCommandsWindow();
+  void drawSequenceWindow();
+  void runSequence();
   void drawLogWindow();
   void drawAbortButton();
   void handleShortcuts();
@@ -62,6 +75,8 @@ class GuiApp {
   void addLog(LogLevel level, const std::string& text);
   void reportSend(const SendResult& result, const char* what);
   bool motionAllowed() const;
+  // Single command from the motion panel (uses approx_mm_).
+  SendResult sendSingle(CommandType type, const AxisArray& axes, const Frame& pose, double velocity);
 
   BridgeConfig config_;
   std::string config_path_;
@@ -83,6 +98,13 @@ class GuiApp {
   int base_ = 0;
   float jog_step_deg_ = 5.0f;
   float jog_step_mm_ = 10.0f;
+  float approx_mm_ = 0.0f;  // single commands: 0 = exact stop
+
+  // sequence panel
+  std::vector<Waypoint> waypoints_;
+  float seq_approx_mm_ = 10.0f;
+  int seq_repeat_ = 1;
+  int last_sequence_id_ = 0;
 
   // log panel
   mutable std::mutex log_mutex_;

@@ -158,6 +158,7 @@ std::string serialize(const RobotCommand& command) {
   root.addChild("Vel").setText(formatReal(command.velocity));
   root.addChild("Tool").setText(std::to_string(command.tool));
   root.addChild("Base").setText(std::to_string(command.base));
+  root.addChild("Apo").setText(formatReal(command.approx_mm));
   writeAxes(root, "Axis", command.axes);
   writeFrame(root, "Pos", command.pose);
   return xml::serialize(root);
@@ -181,12 +182,14 @@ std::optional<RobotCommand> parseRobotCommand(const xml::Element& root) {
   const auto vel = toDouble(root.value("Vel"));
   const auto tool = toInt(root.value("Tool"));
   const auto base = toInt(root.value("Base"));
-  if (!id || !type || !vel || !tool || !base) return std::nullopt;
+  const auto apo = toDouble(root.value("Apo"));
+  if (!id || !type || !vel || !tool || !base || !apo) return std::nullopt;
   c.id = *id;
   c.type = static_cast<CommandType>(*type);  // validated by the executor
   c.velocity = *vel;
   c.tool = *tool;
   c.base = *base;
+  c.approx_mm = *apo;
   if (!readAxes(root, "Axis", c.axes)) return std::nullopt;
   if (!readFrame(root, "Pos", c.pose)) return std::nullopt;
   return c;

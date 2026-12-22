@@ -1,5 +1,7 @@
 // Unit + integration tests for the communication library.
 // Dependency-free on purpose (no gtest needed): run `ctest` or the binary.
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -437,11 +439,14 @@ TEST(integration_sim_cartesian_motion) {
   st = client.latestState();
   CHECK(st && poseError(st->tcp, lin) < 1e-2);
 
-  // unreachable targets are rejected, the robot does not move
+  // unreachable targets are rejected, the robot does not move; a rejection
+  // also drops what was queued behind it (it was sent as a continuation)
   const auto r3 = client.moveCartPtp(Frame{2000, 0, 500, 0, 0, 0}, 50.0, 0, 0);
   const auto r4 = client.moveCartLin(Frame{2000, 0, 500, 0, 0, 0}, 100.0, 0, 0);
   CHECK(waitFor([&] { return statusOf(client, r3.id) == CommandStatus::Rejected; }, 2s));
-  CHECK(waitFor([&] { return statusOf(client, r4.id) == CommandStatus::Rejected; }, 2s));
+  CHECK(waitFor([&] { return statusOf(client, r4.id) == CommandStatus::Aborted; }, 2s));
+  const auto r5 = client.moveCartLin(Frame{2000, 0, 500, 0, 0, 0}, 100.0, 0, 0);
+  CHECK(waitFor([&] { return statusOf(client, r5.id) == CommandStatus::Rejected; }, 2s));
 
   client.disconnect();
   sim.stop();
@@ -633,6 +638,247 @@ TEST(integration_reconnect_marks_lost) {
   CHECK(waitFor([&] { return client.isConnected(); }, 5s));
   client.disconnect();
   sim2.stop();
+}
+
+TEST(command_apo_roundtrip) {
+  RobotCommand c;
+  c.id = 3;
+  c.type = CommandType::PtpAxis;
+  c.approx_mm = 12.5;
+  const std::string xml = protocol::serialize(c);
+  CHECK(xml.find("<Apo>12.5000</Apo>") != std::string::npos);
+  const auto back = protocol::parseRobotCommand(xml::parse(xml));
+  CHECK(back && std::abs(back->approx_mm - 12.5) < 1e-9);
+  // Apo is part of the contract with RosCmd.xml: a record without it is invalid
+  CHECK(!protocol::parseRobotCommand(xml::parse(
+      "<RobotCommand><Id>1</Id><Type>1</Type><Vel>1</Vel><Tool>0</Tool><Base>0</Base>"
+      "<Axis A1=\"0\" A2=\"0\" A3=\"0\" A4=\"0\" A5=\"0\" A6=\"0\"/>"
+      "<Pos X=\"0\" Y=\"0\" Z=\"0\" A=\"0\" B=\"0\" C=\"0\"/></RobotCommand>")));
+}
+
+TEST(repo_eki_xml_matches_protocol) {
+#ifdef KUKA_BRIDGE_SOURCE_CONFIG
+  // every element the PC sends must be declared in RosCmd.xml (and vice versa)
+  std::string path = KUKA_BRIDGE_SOURCE_CONFIG;
+  path = path.substr(0, path.rfind("/config/")) + "/kuka/EthernetKRL/RosCmd.xml";
+  std::ifstream in(path);
+  CHECK(in.good());
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  for (const char* tag : {"RobotCommand/Id", "RobotCommand/Type", "RobotCommand/Vel", "RobotCommand/Tool",
+                          "RobotCommand/Base", "RobotCommand/Apo", "RobotCommand/Axis/@A1", "RobotCommand/Axis/@A6",
+                          "RobotCommand/Pos"}) {
+    CHECK(text.find(std::string("Tag=\"") + tag + "\"") != std::string::npos);
+  }
+#endif
+}
+
+TEST(integration_blending_cuts_corners) {
+  Fixture fx;
+  CHECK(waitFor([&] { return fx.client->isConnected() && fx.client->latestState(); }, 3s));
+  const auto model = KinematicModel::kr6R900Sixx();
+  const Frame p0 = forwardKinematics(model, {0, -90, 90, 0, 45, 0});
+  const auto start = fx.client->moveCartPtp(p0, 100.0, 0, 0);
+  CHECK(start.ok);
+  CHECK(waitFor([&] { return statusOf(*fx.client, start.id) == CommandStatus::Done; }, 3s));
+
+  // square corner: +150 mm in X, then +150 mm in Y, blended with 40 mm
+  Frame a = p0;
+  a.x += 150.0;
+  Frame b = a;
+  b.y += 150.0;
+  std::vector<RobotCommand> seq(2);
+  for (auto& c : seq) {
+    c.type = CommandType::LinCart;
+    c.velocity = 400.0;
+    c.tool = 0;
+    c.base = 0;
+  }
+  seq[0].pose = a;
+  seq[1].pose = b;
+  BridgeConfig cfg = fx.client->config();
+  CHECK(cfg.max_inflight_commands >= 2);
+
+  double min_dist_to_corner = 1e9;
+  std::atomic<bool> sampling{true};
+  std::thread sampler([&] {
+    while (sampling) {
+      const auto st = fx.sim.state();
+      const double dx = st.tcp.x - a.x, dy = st.tcp.y - a.y, dz = st.tcp.z - a.z;
+      min_dist_to_corner = std::min(min_dist_to_corner, std::sqrt(dx * dx + dy * dy + dz * dz));
+      std::this_thread::sleep_for(1ms);
+    }
+  });
+  const auto r = fx.client->sendSequence(seq, 40.0);
+  CHECK(r.ok && r.ids.size() == 2);
+  CHECK(waitFor([&] { return statusOf(*fx.client, r.ids[1]) == CommandStatus::Done; }, 5s));
+  sampling = false;
+  sampler.join();
+  CHECK(statusOf(*fx.client, r.ids[0]) == CommandStatus::Done);
+  // the corner was not visited (approximated), the last point is reached exactly
+  CHECK(min_dist_to_corner > 10.0);
+  std::this_thread::sleep_for(30ms);
+  const auto st = fx.client->latestState();
+  CHECK(st && poseError(st->tcp, b) < 1e-2);
+  const auto progress = fx.client->sequenceProgress(r.sequence_id);
+  CHECK(progress && progress->done == 2 && progress->failed == 0 && progress->finished());
+}
+
+TEST(integration_approximated_single_waits_for_successor) {
+  Fixture fx;
+  CHECK(waitFor([&] { return fx.client->isConnected(); }, 3s));
+  RobotCommand c;
+  c.type = CommandType::PtpAxis;
+  c.velocity = 100.0;
+  c.axes = {20, -90, 90, 0, 0, 0};
+  c.approx_mm = 20.0;
+  const auto r1 = fx.client->send(c);
+  CHECK(r1.ok);
+  // nothing follows: the robot waits at the start of the approximation arc
+  CHECK(waitFor([&] { return statusOf(*fx.client, r1.id) == CommandStatus::Accepted; }, 2s));
+  std::this_thread::sleep_for(600ms);
+  CHECK(statusOf(*fx.client, r1.id) == CommandStatus::Accepted);
+  CHECK(fx.sim.state().busy);
+  // the successor releases it
+  c.axes = {0, -90, 90, 0, 0, 0};
+  c.approx_mm = 0.0;
+  const auto r2 = fx.client->send(c);
+  CHECK(r2.ok);
+  CHECK(waitFor([&] { return statusOf(*fx.client, r2.id) == CommandStatus::Done; }, 3s));
+  CHECK(statusOf(*fx.client, r1.id) == CommandStatus::Done);
+}
+
+TEST(integration_long_sequence_is_streamed) {
+  Fixture fx;
+  CHECK(waitFor([&] { return fx.client->isConnected(); }, 3s));
+  // 40 points > EKI memory (16) > max_inflight_commands (8)
+  std::vector<RobotCommand> seq;
+  for (int i = 0; i < 40; ++i) {
+    RobotCommand c;
+    c.type = CommandType::PtpAxis;
+    c.velocity = 100.0;
+    c.axes = {std::sin(i * 0.3) * 20.0, -90.0 + i * 0.5, 90, 0, 10, 0};
+    seq.push_back(c);
+  }
+  const auto r = fx.client->sendSequence(seq, 5.0);
+  CHECK(r.ok && r.ids.size() == 40);
+  CHECK(fx.client->onRobotCount() <= 8);
+  // a second sequence or a single command must wait until this one is out
+  CHECK(fx.client->queuedCount() > 0);
+  CHECK(!fx.client->sendSequence(seq).ok);
+  CHECK(waitFor([&] {
+    const auto p = fx.client->sequenceProgress(r.sequence_id);
+    return p && p->finished();
+  }, 10s));
+  const auto p = fx.client->sequenceProgress(r.sequence_id);
+  CHECK(p && p->done == 40 && p->failed == 0);
+  CHECK(fx.client->inflightCount() == 0);
+  std::this_thread::sleep_for(30ms);
+  const auto st = fx.client->latestState();
+  CHECK(st && std::abs(st->axes[1] - (-90.0 + 39 * 0.5)) < 1e-3);
+}
+
+TEST(integration_reject_inside_sequence_stops_it) {
+  Fixture fx;
+  CHECK(waitFor([&] { return fx.client->isConnected(); }, 3s));
+  CHECK(fx.client->setOverride(20));
+  std::vector<RobotCommand> seq;
+  for (int i = 0; i < 20; ++i) {
+    RobotCommand c;
+    c.type = CommandType::PtpAxis;
+    c.velocity = 50.0;
+    c.axes = {double(i * 5), -90, 90, 0, 0, 0};
+    seq.push_back(c);
+  }
+  seq[3].axes[1] = 100.0;  // outside the software limits
+  const auto r = fx.client->sendSequence(seq, 10.0);
+  CHECK(r.ok);
+  CHECK(waitFor([&] { return statusOf(*fx.client, r.ids[3]) == CommandStatus::Rejected; }, 3s));
+  CHECK(waitFor([&] {
+    const auto p = fx.client->sequenceProgress(r.sequence_id);
+    return p && p->finished();
+  }, 3s));
+  // nothing after the rejected point is executed, the robot stops
+  for (std::size_t i = 4; i < r.ids.size(); ++i) CHECK(statusOf(*fx.client, r.ids[i]) == CommandStatus::Aborted);
+  CHECK(fx.client->inflightCount() == 0);
+  CHECK(waitFor([&] { return !fx.sim.state().busy; }, 1s));
+  // the robot accepts new commands afterwards
+  const auto again = fx.client->moveAxisPtp({0, -90, 90, 0, 0, 0}, 100.0);
+  CHECK(again.ok);
+  CHECK(waitFor([&] { return statusOf(*fx.client, again.id) == CommandStatus::Done; }, 5s));
+}
+
+TEST(integration_abort_drops_sequence) {
+  Fixture fx;
+  CHECK(waitFor([&] { return fx.client->isConnected(); }, 3s));
+  CHECK(fx.client->setOverride(5));
+  std::vector<RobotCommand> seq;
+  for (int i = 0; i < 30; ++i) {
+    RobotCommand c;
+    c.type = CommandType::PtpAxis;
+    c.velocity = 20.0;
+    c.axes = {double((i % 2) * 40), -90, 90, 0, 0, 0};
+    seq.push_back(c);
+  }
+  const auto r = fx.client->sendSequence(seq, 10.0);
+  CHECK(r.ok);
+  CHECK(waitFor([&] { return statusOf(*fx.client, r.ids[0]) == CommandStatus::Accepted; }, 2s));
+  CHECK(fx.client->queuedCount() > 0);
+  CHECK(fx.client->abort());
+  CHECK(fx.client->queuedCount() == 0);
+  CHECK(waitFor([&] { return fx.client->inflightCount() == 0; }, 2s));
+  const auto p = fx.client->sequenceProgress(r.sequence_id);
+  CHECK(p && p->finished() && p->done == 0);
+  CHECK(waitFor([&] { return !fx.sim.state().busy; }, 1s));
+}
+
+TEST(single_command_blocked_while_sequence_queued) {
+  Fixture fx;
+  CHECK(waitFor([&] { return fx.client->isConnected(); }, 3s));
+  CHECK(fx.client->setOverride(5));
+  std::vector<RobotCommand> seq(20);
+  for (std::size_t i = 0; i < seq.size(); ++i) {
+    seq[i].type = CommandType::PtpAxis;
+    seq[i].velocity = 20.0;
+    seq[i].axes = {double(i % 2) * 30.0, -90, 90, 0, 0, 0};
+  }
+  const auto r = fx.client->sendSequence(seq, 5.0);
+  CHECK(r.ok);
+  const auto single = fx.client->moveAxisPtp({0, -90, 90, 0, 0, 0}, 10.0);
+  CHECK(!single.ok && single.error.find("sequence") != std::string::npos);
+  CHECK(fx.client->abort());
+}
+
+TEST(approximation_needs_two_inflight) {
+  sim::RobotSimulator sim(Fixture::makeOptions());
+  std::string error;
+  CHECK(sim.start(&error));
+  BridgeConfig cfg;
+  cfg.robot_ip = "127.0.0.1";
+  cfg.state_port = sim.statePort();
+  cfg.command_port = sim.commandPort();
+  cfg.max_inflight_commands = 1;
+  cfg.max_ptp_velocity_percent = 100.0;
+  KukaClient client(cfg);
+  client.connect();
+  CHECK(waitFor([&] { return client.isConnected(); }, 3s));
+  // with one command in flight blending would deadlock - it is switched off
+  std::vector<RobotCommand> seq(3);
+  for (std::size_t i = 0; i < seq.size(); ++i) {
+    seq[i].type = CommandType::PtpAxis;
+    seq[i].velocity = 100.0;
+    seq[i].axes = {double(i) * 10.0, -90, 90, 0, 0, 0};
+  }
+  const auto r = client.sendSequence(seq, 20.0);
+  CHECK(r.ok);
+  CHECK(waitFor([&] {
+    const auto p = client.sequenceProgress(r.sequence_id);
+    return p && p->finished();
+  }, 5s));
+  const auto p = client.sequenceProgress(r.sequence_id);
+  CHECK(p && p->done == 3);
+  for (const auto& rec : client.recentCommands()) CHECK(rec.command.approx_mm == 0.0);
+  client.disconnect();
+  sim.stop();
 }
 
 TEST(not_connected_errors) {

@@ -7,7 +7,7 @@
 kuka_bridge:
   ros__parameters:
     # --- connection: must match kuka/EthernetKRL/RosState.xml and RosCmd.xml ---
-    robot_ip: "172.31.1.147"       # TODO on site: KLI address of the KRC 4 (Start-up > Network configuration); 127.0.0.1 = simulator
+    robot_ip: "192.168.1.51"       # TODO on site: KLI address of the KRC 4 (Start-up > Network configuration); 127.0.0.1 = simulator
     state_port: 54600              # RosState.xml <INTERNAL><PORT>
     command_port: 54601            # RosCmd.xml   <INTERNAL><PORT>
     connect_timeout_ms: 2000
@@ -15,13 +15,20 @@ kuka_bridge:
     state_timeout_ms: 500          # no RobotState for this long = stale
 
     # --- command limits (the robot applies its own limits in ros_bridge.dat) ---
-    max_inflight_commands: 1       # first commissioning: 1 (target 8; EKI keeps max. 16 records per element)
+    max_inflight_commands: 4       # commands on the robot at once (target 8; EKI keeps max. 16 records); continuous motion needs >= 2
     max_ptp_velocity_percent: 20.0 # first commissioning (target 50.0)
     max_lin_velocity_mm_s: 100.0   # first commissioning (target 250.0)
     default_ptp_velocity_percent: 5.0  # first commissioning (target 10.0)
     default_lin_velocity_mm_s: 50.0    # first commissioning (target 100.0)
     default_tool: 0                # TOOL_DATA[n], 0 = flange; set your calibrated tool after commissioning
     default_base: 0                # BASE_DATA[n], 0 = world
+
+    # --- continuous motion (approximation C_DIS, protocol v0.3) ---
+    # Blending needs max_inflight_commands >= 2 (better 4..8): the robot can finish an
+    # approximated point only after the next command has arrived.
+    max_approx_mm: 50.0            # clamp (robot side: ROS_MAX_APO in ros_bridge.dat)
+    default_approx_mm: 10.0        # sequences: every point except the last (always exact)
+    max_sequence_length: 500       # points per sequence (streamed from a PC-side queue)
 
     # --- ROS 2 ---
     joint_names: ["joint_a1", "joint_a2", "joint_a3", "joint_a4", "joint_a5", "joint_a6"]

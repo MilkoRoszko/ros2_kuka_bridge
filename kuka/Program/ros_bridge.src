@@ -1,5 +1,5 @@
 &ACCESS RVP
-&REL 1
+&REL 2
 &PARAM EDITMASK = *
 &PARAM TEMPLATE = C:\KRC\Roboter\Template\vorgabe
 &PARAM DISKPATH = KRC:\R1\Program\RosBridge
@@ -8,30 +8,54 @@ DEF ros_bridge( )
 ; KUKA Agilus <-> ROS 2 bridge - command executor (robot interpreter)
 ;
 ; Channel : RosCmd   (EthernetKRL\RosCmd.xml, KRC = TCP server :54601)
-; Receives: <RobotCommand> records, executes them one by one (FIFO)
+; Receives: <RobotCommand> records (FIFO, max. 16 in the EKI memory)
 ; Sends   : <RobotAck><Id/><Status/></RobotAck>
-;             Status  1 = accepted (motion starts)
-;                     2 = done
+;             Status  1 = accepted (validated and planned by the advance run)
+;                     2 = done (end point reached; with approximation:
+;                         middle of the approximation arc)
 ;                    -1 = rejected (invalid data / outside limits)
-;                    -2 = aborted
+;                    -2 = aborted (braked or dropped from the queue)
+;
+; Continuous motion (protocol v0.3)
+;   Commands are read and planned in the ADVANCE RUN, up to $ADVANCE
+;   motions ahead of the robot. Apo > 0 [mm] programs the motion with
+;   C_DIS, so the robot does not stop at that point but blends into the
+;   next command. Apo = 0 = exact stop.
+;   Apo > 0 means "another point follows": if the next command does not
+;   arrive in time, the robot waits at the start of the approximation
+;   arc. The PC therefore always sends the LAST point with Apo = 0.
+;   DONE is sent by a TRIGGER (main run), not by the advance run.
+;   Nothing in the streaming loop may trigger an advance run stop
+;   (no $POS_ACT, $AXIS_ACT, $IN, WAIT SEC, WAIT FOR without CONTINUE).
+;
+; Stopping (BRAKE + RESUME in ros_on_stop, interrupts 91 and 92)
+;   abort from the PC ($FLAG[42])  -> all planned motions -2, queue -2
+;   rejected command               -> -1; if the robot is in the middle of
+;                                     an approximated sequence it brakes
+;                                     like an abort, otherwise planned
+;                                     exact motions finish; queue -2
+;   command link lost ($FLAG[50])  -> brake, queue cleared (no answers)
 ;
 ; Flags (must match the XML files):
 ;   $FLAG[40] RosState connected (ALIVE)    - set by EKI
 ;   $FLAG[41] RosState: override received   - set by EKI
-;   $FLAG[42] RosState: abort received      - set by EKI
+;   $FLAG[42] RosState: abort received      - set by EKI (also raised
+;                                             here after a rejection)
 ;   $FLAG[50] RosCmd connected (ALIVE)      - set by EKI
 ;   $FLAG[51] RosCmd: command received      - set by EKI
-; Interrupt priority 91 is used for the abort handler.
+; Interrupt priorities: 91 (abort), 92 (command link lost).
 ;
 ; Command types:
 ;   1 = PTP to axis target   (Vel = % of max axis speed)
 ;   2 = PTP to Cartesian pose (Vel = % of max axis speed)
 ;   3 = LIN to Cartesian pose (Vel = mm/s)
 ;
-; Test in T1 first, with low override.
+; Program run mode GO (not MSTEP/ISTEP) - in step modes every point is
+; an exact stop. Test in T1 first, with low override.
 ;=====================================================================
 ;FOLD Declaration
   DECL EKI_STATUS RET
+  INT i
 ;ENDFOLD (Declaration)
 ;FOLD INI
   ;FOLD BASISTECH INI
@@ -43,12 +67,19 @@ DEF ros_bridge( )
   ;ENDFOLD (USER INI)
 ;ENDFOLD (INI)
 
-  ROS_CMD_BUSY=FALSE
+  $ADVANCE=3
   ROS_ACTIVE_CMD_ID=0
   ros_cmd_was_conn=FALSE
-  ros_aborted=FALSE
+  ros_reset_plan()
   $FLAG[42]=FALSE
   $FLAG[51]=FALSE
+
+  ; software limits are copied once, so that validation in the
+  ; advance run never touches machine data
+  FOR i=1 TO 6
+    ros_soft_min[i]=$SOFTN_END[i]
+    ros_soft_max[i]=$SOFTP_END[i]
+  ENDFOR
 
   ; BCO run without moving the robot
   PTP $AXIS_ACT
@@ -56,156 +87,138 @@ DEF ros_bridge( )
   RET=EKI_Init("RosCmd")
   RET=EKI_Open("RosCmd")
 
-  LOOP
-    IF $FLAG[42] THEN
-      ; abort received while idle -> drop queued commands
-      ros_drop_queue()
-    ENDIF
+  ; both stop sources use the same handler (BRAKE + RESUME); the
+  ; interrupts are switched on only inside ros_stream()
+  INTERRUPT DECL 91 WHEN $FLAG[42]==TRUE DO ros_on_stop()
+  INTERRUPT DECL 92 WHEN $FLAG[50]==FALSE DO ros_on_stop()
 
-    IF NOT $FLAG[50] THEN
-      ros_handle_disconnect()
-      WAIT SEC 0.1
-    ELSE
-      ros_cmd_was_conn=TRUE
+  LOOP
+    ros_wait_client()
+    ros_stream()
+    ; we get here through RESUME in ros_on_stop(), or when ros_stream()
+    ; returned at once because a stop condition was already active
+    INTERRUPT OFF 91
+    INTERRUPT OFF 92
+    ros_after_stop()
+  ENDLOOP
+END
+
+;---------------------------------------------------------------------
+; Waits for a PC on the command channel. Main level, robot is idle.
+;---------------------------------------------------------------------
+DEF ros_wait_client()
+  DECL EKI_STATUS RET
+  IF NOT $FLAG[50] THEN
+    IF ros_cmd_was_conn THEN
+      ; never execute commands that arrived before the link was lost
+      RET=EKI_ClearBuffer("RosCmd","RobotCommand")
       $FLAG[51]=FALSE
-      RET=EKI_CheckBuffer("RosCmd","RobotCommand/Id")
-      IF RET.Buff>0 THEN
-        ros_process_command()
-      ELSE
-        WAIT FOR $FLAG[51] OR $FLAG[42] OR NOT $FLAG[50]
-      ENDIF
+      ; server mode: listen for the next client
+      RET=EKI_Open("RosCmd")
+      ros_cmd_was_conn=FALSE
+    ENDIF
+    WAIT FOR $FLAG[50]
+  ENDIF
+  ros_cmd_was_conn=TRUE
+END
+
+;---------------------------------------------------------------------
+; Streaming loop. Runs in the advance run and never stops it: the robot
+; executes the planned motions while the next records are read.
+; Left only through RESUME (interrupts 91/92) or the early RETURN.
+;---------------------------------------------------------------------
+DEF ros_stream()
+  DECL EKI_STATUS RET
+
+  INTERRUPT ON 91
+  INTERRUPT ON 92
+  IF $FLAG[42] OR NOT $FLAG[50] THEN
+    ; the condition is already TRUE, so the interrupts would never see an
+    ; edge - nothing is planned at this point, a normal return is safe
+    INTERRUPT OFF 91
+    INTERRUPT OFF 92
+    RETURN
+  ENDIF
+
+  LOOP
+    CONTINUE
+    $FLAG[51]=FALSE
+    RET=EKI_CheckBuffer("RosCmd","RobotCommand/Id")
+    IF RET.Buff>0 THEN
+      ros_plan_command()
+    ELSE
+      ; wait for the next record IN THE ADVANCE RUN (no advance run stop):
+      ; the planned motions keep running and can still be approximated
+      CONTINUE
+      WAIT FOR $FLAG[51]
     ENDIF
   ENDLOOP
 END
 
 ;---------------------------------------------------------------------
-; Reads exactly one record from the EKI memory. ALL elements are read
-; every time, otherwise the per-element FIFOs would get out of sync.
+; Reads, validates and plans one command (advance run).
 ;---------------------------------------------------------------------
-DEF ros_process_command()
-  DECL EKI_STATUS RET
-  INT cmd_id, i
-  REAL ax[6]
-  BOOL valid
+DEF ros_plan_command()
+  DECL AXIS tgt_axis
+  DECL FRAME tgt_frame
+  REAL apo, v
 
-  INTERRUPT DECL 91 WHEN $FLAG[42]==TRUE DO ros_on_abort()
+  ros_read_record()
 
-  cmd_id=0
-  ros_cmd_type=0
-  ros_cmd_vel=0.0
-  ros_cmd_tool=0
-  ros_cmd_base=0
-  FOR i=1 TO 6
-    ax[i]=0.0
-  ENDFOR
-  ros_cmd_frame={X 0.0,Y 0.0,Z 0.0,A 0.0,B 0.0,C 0.0}
-
-  RET=EKI_GetInt("RosCmd","RobotCommand/Id",cmd_id)
-  RET=EKI_GetInt("RosCmd","RobotCommand/Type",ros_cmd_type)
-  RET=EKI_GetReal("RosCmd","RobotCommand/Vel",ros_cmd_vel)
-  RET=EKI_GetInt("RosCmd","RobotCommand/Tool",ros_cmd_tool)
-  RET=EKI_GetInt("RosCmd","RobotCommand/Base",ros_cmd_base)
-  RET=EKI_GetReal("RosCmd","RobotCommand/Axis/@A1",ax[1])
-  RET=EKI_GetReal("RosCmd","RobotCommand/Axis/@A2",ax[2])
-  RET=EKI_GetReal("RosCmd","RobotCommand/Axis/@A3",ax[3])
-  RET=EKI_GetReal("RosCmd","RobotCommand/Axis/@A4",ax[4])
-  RET=EKI_GetReal("RosCmd","RobotCommand/Axis/@A5",ax[5])
-  RET=EKI_GetReal("RosCmd","RobotCommand/Axis/@A6",ax[6])
-  RET=EKI_GetFrame("RosCmd","RobotCommand/Pos",ros_cmd_frame)
-
-  ;--- validation ----------------------------------------------------
-  valid=TRUE
-  IF ros_cmd_vel<=0.0 THEN
-    valid=FALSE
-  ENDIF
-  IF (ros_cmd_tool<0) OR (ros_cmd_tool>16) THEN
-    valid=FALSE
-  ENDIF
-  IF (ros_cmd_base<0) OR (ros_cmd_base>32) THEN
-    valid=FALSE
-  ENDIF
-  IF (ros_cmd_type<1) OR (ros_cmd_type>3) THEN
-    valid=FALSE
-  ENDIF
-  IF ros_cmd_type==1 THEN
-    FOR i=1 TO 6
-      IF (ax[i]<$SOFTN_END[i]) OR (ax[i]>$SOFTP_END[i]) THEN
-        valid=FALSE
-      ENDIF
-    ENDFOR
-  ENDIF
-  ; reachability of Cartesian targets (types 2, 3) is checked by the controller
-
-  IF NOT valid THEN
-    ros_send_ack(cmd_id,-1)
+  ros_check_command()
+  IF NOT ros_cmd_ok THEN
+    ros_reject()
     RETURN
   ENDIF
 
-  ros_cmd_axis.A1=ax[1]
-  ros_cmd_axis.A2=ax[2]
-  ros_cmd_axis.A3=ax[3]
-  ros_cmd_axis.A4=ax[4]
-  ros_cmd_axis.A5=ax[5]
-  ros_cmd_axis.A6=ax[6]
+  apo=ros_cmd_apo
+  IF apo>ROS_MAX_APO THEN
+    apo=ROS_MAX_APO
+  ENDIF
 
-  ;--- execution -----------------------------------------------------
-  ROS_ACTIVE_CMD_ID=cmd_id
+  ; register the command; the DONE trigger of its motion removes it
+  IF ros_ring_rd==ros_ring_wr THEN
+    ROS_ACTIVE_CMD_ID=ros_cmd_id
+  ENDIF
+  ros_ring[ros_ring_wr]=ros_cmd_id
+  ros_ring_wr=(ros_ring_wr MOD 16)+1
   ROS_CMD_BUSY=TRUE
-  ros_aborted=FALSE
-  ros_send_ack(cmd_id,1)
+  ros_plan_open=(apo>0.0)
+  ros_send_ack(ros_cmd_id,1)
 
-  IF $FLAG[42] THEN
-    ; abort arrived before the motion started
-    $FLAG[42]=FALSE
-    ros_aborted=TRUE
-  ELSE
-    INTERRUPT ON 91
-    ros_execute_motion()
-    ; RESUME in ros_on_abort() continues here
-    INTERRUPT OFF 91
+  IF apo>0.0 THEN
+    $APO.CDIS=apo
   ENDIF
-
-  ROS_CMD_BUSY=FALSE
-  IF ros_aborted THEN
-    ros_send_ack(cmd_id,-2)
-    ros_drop_queue()
-  ELSE
-    ros_send_ack(cmd_id,2)
-  ENDIF
-END
-
-;---------------------------------------------------------------------
-; Executes the motion stored in ros_cmd_*. Must end with an advance
-; run stop so that RESUME in the abort handler is allowed.
-;---------------------------------------------------------------------
-DEF ros_execute_motion()
-  DECL E6AXIS tgt_axis
-  DECL E6POS tgt_pos
-  REAL v
 
   SWITCH ros_cmd_type
     CASE 1
       ros_set_ptp_speed()
-      tgt_axis=$AXIS_ACT
-      tgt_axis.A1=ros_cmd_axis.A1
-      tgt_axis.A2=ros_cmd_axis.A2
-      tgt_axis.A3=ros_cmd_axis.A3
-      tgt_axis.A4=ros_cmd_axis.A4
-      tgt_axis.A5=ros_cmd_axis.A5
-      tgt_axis.A6=ros_cmd_axis.A6
-      PTP tgt_axis
+      tgt_axis.A1=ros_cmd_ax[1]
+      tgt_axis.A2=ros_cmd_ax[2]
+      tgt_axis.A3=ros_cmd_ax[3]
+      tgt_axis.A4=ros_cmd_ax[4]
+      tgt_axis.A5=ros_cmd_ax[5]
+      tgt_axis.A6=ros_cmd_ax[6]
+      IF apo>0.0 THEN
+        TRIGGER WHEN DISTANCE=1 DELAY=0 DO ros_trg_done() PRIO=-1
+        PTP tgt_axis C_DIS
+      ELSE
+        TRIGGER WHEN DISTANCE=1 DELAY=0 DO ros_trg_done() PRIO=-1
+        PTP tgt_axis
+      ENDIF
 
     CASE 2
       ros_apply_tool_base()
       ros_set_ptp_speed()
-      tgt_pos=$POS_ACT
-      tgt_pos.X=ros_cmd_frame.X
-      tgt_pos.Y=ros_cmd_frame.Y
-      tgt_pos.Z=ros_cmd_frame.Z
-      tgt_pos.A=ros_cmd_frame.A
-      tgt_pos.B=ros_cmd_frame.B
-      tgt_pos.C=ros_cmd_frame.C
-      PTP tgt_pos
+      tgt_frame=ros_cmd_frame
+      ; FRAME target: S is kept from the previous point, T = shortest path
+      IF apo>0.0 THEN
+        TRIGGER WHEN DISTANCE=1 DELAY=0 DO ros_trg_done() PRIO=-1
+        PTP tgt_frame C_DIS
+      ELSE
+        TRIGGER WHEN DISTANCE=1 DELAY=0 DO ros_trg_done() PRIO=-1
+        PTP tgt_frame
+      ENDIF
 
     CASE 3
       ros_apply_tool_base()
@@ -214,17 +227,179 @@ DEF ros_execute_motion()
         v=ROS_MAX_LIN_VEL
       ENDIF
       $VEL.CP=v
-      tgt_pos=$POS_ACT
-      tgt_pos.X=ros_cmd_frame.X
-      tgt_pos.Y=ros_cmd_frame.Y
-      tgt_pos.Z=ros_cmd_frame.Z
-      tgt_pos.A=ros_cmd_frame.A
-      tgt_pos.B=ros_cmd_frame.B
-      tgt_pos.C=ros_cmd_frame.C
-      LIN tgt_pos
+      tgt_frame=ros_cmd_frame
+      IF apo>0.0 THEN
+        TRIGGER WHEN DISTANCE=1 DELAY=0 DO ros_trg_done() PRIO=-1
+        LIN tgt_frame C_DIS
+      ELSE
+        TRIGGER WHEN DISTANCE=1 DELAY=0 DO ros_trg_done() PRIO=-1
+        LIN tgt_frame
+      ENDIF
   ENDSWITCH
+END
 
-  WAIT SEC 0
+;---------------------------------------------------------------------
+; Reads exactly one record from the EKI memory. ALL elements are read
+; every time, otherwise the per-element FIFOs would get out of sync.
+;---------------------------------------------------------------------
+DEF ros_read_record()
+  DECL EKI_STATUS RET
+  INT i
+
+  ros_cmd_id=0
+  ros_cmd_type=0
+  ros_cmd_vel=0.0
+  ros_cmd_tool=0
+  ros_cmd_base=0
+  ros_cmd_apo=0.0
+  FOR i=1 TO 6
+    ros_cmd_ax[i]=0.0
+  ENDFOR
+  ros_cmd_frame={X 0.0,Y 0.0,Z 0.0,A 0.0,B 0.0,C 0.0}
+
+  RET=EKI_GetInt("RosCmd","RobotCommand/Id",ros_cmd_id)
+  RET=EKI_GetInt("RosCmd","RobotCommand/Type",ros_cmd_type)
+  RET=EKI_GetReal("RosCmd","RobotCommand/Vel",ros_cmd_vel)
+  RET=EKI_GetInt("RosCmd","RobotCommand/Tool",ros_cmd_tool)
+  RET=EKI_GetInt("RosCmd","RobotCommand/Base",ros_cmd_base)
+  RET=EKI_GetReal("RosCmd","RobotCommand/Apo",ros_cmd_apo)
+  RET=EKI_GetReal("RosCmd","RobotCommand/Axis/@A1",ros_cmd_ax[1])
+  RET=EKI_GetReal("RosCmd","RobotCommand/Axis/@A2",ros_cmd_ax[2])
+  RET=EKI_GetReal("RosCmd","RobotCommand/Axis/@A3",ros_cmd_ax[3])
+  RET=EKI_GetReal("RosCmd","RobotCommand/Axis/@A4",ros_cmd_ax[4])
+  RET=EKI_GetReal("RosCmd","RobotCommand/Axis/@A5",ros_cmd_ax[5])
+  RET=EKI_GetReal("RosCmd","RobotCommand/Axis/@A6",ros_cmd_ax[6])
+  RET=EKI_GetFrame("RosCmd","RobotCommand/Pos",ros_cmd_frame)
+END
+
+; Sets ros_cmd_ok. A plain subprogram (no DEFFCT), so that RESUME from
+; the stop interrupt is always permitted while it runs.
+DEF ros_check_command()
+  INT i
+  ros_cmd_ok=TRUE
+  IF ros_cmd_vel<=0.0 THEN
+    ros_cmd_ok=FALSE
+  ENDIF
+  IF ros_cmd_apo<0.0 THEN
+    ros_cmd_ok=FALSE
+  ENDIF
+  IF (ros_cmd_tool<0) OR (ros_cmd_tool>16) THEN
+    ros_cmd_ok=FALSE
+  ENDIF
+  IF (ros_cmd_base<0) OR (ros_cmd_base>32) THEN
+    ros_cmd_ok=FALSE
+  ENDIF
+  IF (ros_cmd_type<1) OR (ros_cmd_type>3) THEN
+    ros_cmd_ok=FALSE
+  ENDIF
+  IF ros_cmd_type==1 THEN
+    FOR i=1 TO 6
+      IF (ros_cmd_ax[i]<ros_soft_min[i]) OR (ros_cmd_ax[i]>ros_soft_max[i]) THEN
+        ros_cmd_ok=FALSE
+      ENDIF
+    ENDFOR
+  ENDIF
+  ; reachability of Cartesian targets (types 2, 3) is checked by the controller
+END
+
+;---------------------------------------------------------------------
+; Rejected command (advance run). The rest of the queue is dropped,
+; because it was sent as a continuation of the rejected point.
+;---------------------------------------------------------------------
+DEF ros_reject()
+  ros_send_ack(ros_cmd_id,-1)
+  IF (ros_ring_rd<>ros_ring_wr) AND ros_plan_open THEN
+    ; the last planned motion is approximated and now has no successor:
+    ; stop like an abort - the flag stays TRUE until ros_after_stop()
+    CONTINUE
+    $FLAG[42]=TRUE
+    CONTINUE
+    WAIT FOR NOT $FLAG[42]
+  ELSE
+    ; planned exact motions finish normally
+    ros_drain_queue()
+    ; advance run stop: let the robot finish, catch records still on the way
+    WAIT SEC 0.1
+    ros_drain_queue()
+  ENDIF
+END
+
+;---------------------------------------------------------------------
+; DONE trigger (main run, interrupt context): the oldest planned command
+; has reached its end point / the middle of its approximation arc.
+;---------------------------------------------------------------------
+DEF ros_trg_done()
+  INT done_id
+  IF ros_ring_rd==ros_ring_wr THEN
+    RETURN
+  ENDIF
+  done_id=ros_ring[ros_ring_rd]
+  ros_ring_rd=(ros_ring_rd MOD 16)+1
+  IF ros_ring_rd==ros_ring_wr THEN
+    ROS_CMD_BUSY=FALSE
+  ELSE
+    ROS_ACTIVE_CMD_ID=ros_ring[ros_ring_rd]
+  ENDIF
+  ros_send_ack(done_id,2)
+END
+
+;---------------------------------------------------------------------
+; Interrupt 91 (abort / rejection) and 92 (command link lost).
+; RESUME discards everything the advance run has planned and continues
+; in ros_bridge() after the call of ros_stream().
+;---------------------------------------------------------------------
+DEF ros_on_stop()
+  INTERRUPT OFF 91
+  INTERRUPT OFF 92
+  BRAKE
+  RESUME
+END
+
+;---------------------------------------------------------------------
+; Main level after a stop: answer what was planned, drop the queue.
+;---------------------------------------------------------------------
+DEF ros_after_stop()
+  DECL EKI_STATUS RET
+  ; reset first: an abort arriving during the cleanup is kept and
+  ; handled by the check at the start of ros_stream()
+  $FLAG[42]=FALSE
+  IF NOT $FLAG[50] THEN
+    ; link lost: nobody to answer, ros_wait_client() clears the memory
+    ros_reset_plan()
+  ELSE
+    WHILE ros_ring_rd<>ros_ring_wr
+      ros_send_ack(ros_ring[ros_ring_rd],-2)
+      ros_ring_rd=(ros_ring_rd MOD 16)+1
+    ENDWHILE
+    ros_reset_plan()
+    ros_drain_queue()
+    ; records still on the way are dropped as well
+    WAIT SEC 0.1
+    ros_drain_queue()
+  ENDIF
+END
+
+;---------------------------------------------------------------------
+; Reads every queued record and answers it with -2 (aborted).
+;---------------------------------------------------------------------
+DEF ros_drain_queue()
+  DECL EKI_STATUS RET
+  RET=EKI_CheckBuffer("RosCmd","RobotCommand/Id")
+  WHILE RET.Buff>0
+    ros_read_record()
+    ros_send_ack(ros_cmd_id,-2)
+    RET=EKI_CheckBuffer("RosCmd","RobotCommand/Id")
+  ENDWHILE
+  $FLAG[51]=FALSE
+END
+
+DEF ros_reset_plan()
+  ros_ring_rd=1
+  ros_ring_wr=1
+  ros_plan_open=FALSE
+  ros_plan_tool=-1
+  ros_plan_base=-1
+  ROS_CMD_BUSY=FALSE
 END
 
 DEF ros_set_ptp_speed()
@@ -243,12 +418,18 @@ DEF ros_set_ptp_speed()
   ENDFOR
 END
 
+;---------------------------------------------------------------------
+; Tool/base are only switched when they change (advance run).
+;---------------------------------------------------------------------
 DEF ros_apply_tool_base()
-  BAS(#TOOL,ros_cmd_tool)
-  BAS(#BASE,ros_cmd_base)
-  $IPO_MODE=#BASE
-  ; let the main run catch up so $POS_ACT refers to the new tool/base
-  WAIT SEC 0
+  IF ros_cmd_tool<>ros_plan_tool THEN
+    BAS(#TOOL,ros_cmd_tool)
+    ros_plan_tool=ros_cmd_tool
+  ENDIF
+  IF ros_cmd_base<>ros_plan_base THEN
+    BAS(#BASE,ros_cmd_base)
+    ros_plan_base=ros_cmd_base
+  ENDIF
 END
 
 DEF ros_send_ack(ack_id:IN,ack_status:IN)
@@ -257,30 +438,4 @@ DEF ros_send_ack(ack_id:IN,ack_status:IN)
   RET=EKI_SetInt("RosCmd","RobotAck/Id",ack_id)
   RET=EKI_SetInt("RosCmd","RobotAck/Status",ack_status)
   RET=EKI_Send("RosCmd","RobotAck")
-END
-
-DEF ros_drop_queue()
-  DECL EKI_STATUS RET
-  RET=EKI_ClearBuffer("RosCmd","RobotCommand")
-  $FLAG[51]=FALSE
-  $FLAG[42]=FALSE
-END
-
-DEF ros_handle_disconnect()
-  DECL EKI_STATUS RET
-  IF ros_cmd_was_conn THEN
-    ; never execute commands that arrived before the link was lost
-    RET=EKI_ClearBuffer("RosCmd","RobotCommand")
-    $FLAG[51]=FALSE
-    ; server mode: listen for the next client
-    RET=EKI_Open("RosCmd")
-    ros_cmd_was_conn=FALSE
-  ENDIF
-END
-
-DEF ros_on_abort()
-  BRAKE
-  $FLAG[42]=FALSE
-  ros_aborted=TRUE
-  RESUME
 END

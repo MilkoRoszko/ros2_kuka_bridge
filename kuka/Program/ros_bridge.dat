@@ -1,5 +1,5 @@
 &ACCESS RVO
-&REL 1
+&REL 2
 DEFDAT ros_bridge PUBLIC
 ;FOLD Shared with the Submit interpreter (ros_state.src)
 DECL GLOBAL INT ROS_ACTIVE_CMD_ID=0
@@ -11,15 +11,65 @@ DECL GLOBAL INT ROS_STATE_PERIOD_MS=20
 DECL GLOBAL REAL ROS_MAX_PTP_VEL=20.0
 DECL GLOBAL REAL ROS_PTP_ACC=20.0
 DECL GLOBAL REAL ROS_MAX_LIN_VEL=0.1
+; maximum approximation distance [mm] (C_DIS), larger values are clamped
+DECL GLOBAL REAL ROS_MAX_APO=50.0
 ;ENDFOLD (Safety limits applied on the robot side (independent of the PC))
 ;FOLD Internal state of ros_bridge.src
 DECL BOOL ros_cmd_was_conn=FALSE
-DECL BOOL ros_aborted=FALSE
+DECL INT ros_cmd_id=0
 DECL INT ros_cmd_type=0
 DECL REAL ros_cmd_vel=0.0
 DECL INT ros_cmd_tool=0
 DECL INT ros_cmd_base=0
-DECL E6AXIS ros_cmd_axis={A1 0.0,A2 0.0,A3 0.0,A4 0.0,A5 0.0,A6 0.0,E1 0.0,E2 0.0,E3 0.0,E4 0.0,E5 0.0,E6 0.0}
+DECL REAL ros_cmd_apo=0.0
+DECL BOOL ros_cmd_ok=FALSE
+DECL REAL ros_cmd_ax[6]
+ros_cmd_ax[1]=0.0
+ros_cmd_ax[2]=0.0
+ros_cmd_ax[3]=0.0
+ros_cmd_ax[4]=0.0
+ros_cmd_ax[5]=0.0
+ros_cmd_ax[6]=0.0
 DECL FRAME ros_cmd_frame={X 0.0,Y 0.0,Z 0.0,A 0.0,B 0.0,C 0.0}
+; software limit switches, copied at program start
+DECL REAL ros_soft_min[6]
+ros_soft_min[1]=0.0
+ros_soft_min[2]=0.0
+ros_soft_min[3]=0.0
+ros_soft_min[4]=0.0
+ros_soft_min[5]=0.0
+ros_soft_min[6]=0.0
+DECL REAL ros_soft_max[6]
+ros_soft_max[1]=0.0
+ros_soft_max[2]=0.0
+ros_soft_max[3]=0.0
+ros_soft_max[4]=0.0
+ros_soft_max[5]=0.0
+ros_soft_max[6]=0.0
+; ids of planned, not yet finished commands (ring buffer, rd == wr: empty)
+DECL INT ros_ring[16]
+ros_ring[1]=0
+ros_ring[2]=0
+ros_ring[3]=0
+ros_ring[4]=0
+ros_ring[5]=0
+ros_ring[6]=0
+ros_ring[7]=0
+ros_ring[8]=0
+ros_ring[9]=0
+ros_ring[10]=0
+ros_ring[11]=0
+ros_ring[12]=0
+ros_ring[13]=0
+ros_ring[14]=0
+ros_ring[15]=0
+ros_ring[16]=0
+DECL INT ros_ring_rd=1
+DECL INT ros_ring_wr=1
+; TRUE if the last planned motion is approximated (expects a successor)
+DECL BOOL ros_plan_open=FALSE
+; tool/base used by the last planned Cartesian motion (-1 = not set yet)
+DECL INT ros_plan_tool=-1
+DECL INT ros_plan_base=-1
 ;ENDFOLD (Internal state of ros_bridge.src)
 ENDDAT

@@ -10,6 +10,13 @@
 //     PC -> robot : <RobotCommand> (motion, queued FIFO on the robot)
 //     robot -> PC : <RobotAck>     (accepted / done / rejected / aborted)
 //
+// Continuous motion (protocol v0.3): the robot reads and plans commands in
+// its advance run, several motions ahead. RobotCommand/Apo > 0 [mm] makes the
+// motion approximated (C_DIS): the robot blends into the next command instead
+// of stopping. Apo > 0 means "another point follows" - the last point of a
+// sequence must have Apo = 0, otherwise the robot waits at the start of the
+// approximation arc for a successor that never comes.
+//
 // Units follow KUKA conventions: mm and degrees, orientation as A/B/C
 // (rotation about Z, then Y, then X).
 #pragma once
@@ -54,10 +61,14 @@ struct RobotCommand {
   double velocity = 10.0;  // PTP: percent of max axis speed, LIN: mm/s
   int tool = 1;            // TOOL_DATA index (0 = flange)
   int base = 0;            // BASE_DATA index (0 = world)
+  double approx_mm = 0.0;  // Apo: 0 = exact stop, > 0 = approximation distance (C_DIS) [mm]
   AxisArray axes{};        // used by PtpAxis
   Frame pose;              // used by PtpCart / LinCart
 };
 
+// Accepted = validated and planned by the robot's advance run (the motion may
+// start later, after the motions planned before it). Done = end point reached,
+// or the middle of the approximation arc for an approximated motion.
 enum class AckStatus : int { Accepted = 1, Done = 2, Rejected = -1, Aborted = -2 };
 
 struct RobotAck {

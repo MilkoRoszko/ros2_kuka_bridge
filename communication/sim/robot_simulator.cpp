@@ -179,11 +179,14 @@ void RobotSimulator::commandServerLoop() {
       command_fd_ = -1;
     }
     {
-      // ros_bridge.src clears the EKI memory when the link drops
+      // ros_bridge.src brakes (interrupt 92) and clears the EKI memory
       std::lock_guard<std::mutex> lock(mutex_);
       queue_.clear();
+      planned_.clear();
+      active_.reset();
+      state_.busy = false;
     }
-    log("RosCmd: client disconnected, queue cleared");
+    log("RosCmd: client disconnected, robot stopped, queue cleared");
   }
 }
 
@@ -199,6 +202,7 @@ std::optional<std::string> RobotSimulator::validate(const RobotCommand& cmd) con
   if (cmd.velocity <= 0.0) return "velocity <= 0";
   if (cmd.tool < 0 || cmd.tool > 16) return "tool out of range";
   if (cmd.base < 0 || cmd.base > 32) return "base out of range";
+  if (cmd.approx_mm < 0.0) return "approximation < 0";
   if (cmd.type == CommandType::PtpAxis) {
     const auto& j = options_.model.joints;
     for (std::size_t i = 0; i < kNumAxes; ++i) {
@@ -222,16 +226,17 @@ Frame RobotSimulator::linearPose(const ActiveMotion& m, double s) const {
   return f;
 }
 
-std::optional<std::string> RobotSimulator::plan(const RobotCommand& cmd, ActiveMotion& m) const {
+std::optional<std::string> RobotSimulator::plan(const RobotCommand& cmd, const AxisArray& start,
+                                                ActiveMotion& m) const {
   m.command = cmd;
-  m.start_axes = state_.axes;
+  m.start_axes = start;
   const double vel_pct = std::min(cmd.velocity, 100.0);
 
   if (cmd.type == CommandType::PtpAxis || cmd.type == CommandType::PtpCart) {
     if (cmd.type == CommandType::PtpAxis) {
       m.target_axes = cmd.axes;
     } else {
-      const auto ik = inverseKinematicsNearest(options_.model, cmd.pose, state_.axes);
+      const auto ik = inverseKinematicsNearest(options_.model, cmd.pose, start);
       if (!ik) return "Cartesian target not reachable";
       m.target_axes = *ik;
     }
@@ -241,7 +246,7 @@ std::optional<std::string> RobotSimulator::plan(const RobotCommand& cmd, ActiveM
   } else {
     // LIN: check the whole straight-line path before accepting the command
     m.linear = true;
-    m.start_pose = forwardKinematics(options_.model, state_.axes);
+    m.start_pose = forwardKinematics(options_.model, start);
     m.start_q = abcToQuaternion(m.start_pose.a, m.start_pose.b, m.start_pose.c);
     m.end_q = abcToQuaternion(cmd.pose.a, cmd.pose.b, cmd.pose.c);
     const double dx = cmd.pose.x - m.start_pose.x;
@@ -251,7 +256,7 @@ std::optional<std::string> RobotSimulator::plan(const RobotCommand& cmd, ActiveM
     const double angle = angularDistanceDeg(m.start_q, m.end_q);
 
     const int samples = std::clamp(static_cast<int>(std::max(dist / 2.0, angle)), 2, 2000);
-    AxisArray seed = state_.axes;
+    AxisArray seed = start;
     for (int k = 1; k <= samples; ++k) {
       const auto ik = inverseKinematicsNearest(options_.model, linearPose(m, double(k) / samples), seed);
       if (!ik) return "LIN path leaves the workspace";
@@ -269,6 +274,75 @@ std::optional<std::string> RobotSimulator::plan(const RobotCommand& cmd, ActiveM
 
 // ------------------------------------------------------------ motion loop
 
+void RobotSimulator::stopAll(std::vector<RobotAck>& acks) {
+  if (active_) acks.push_back({active_->command.id, AckStatus::Aborted});
+  for (const auto& m : planned_) acks.push_back({m.command.id, AckStatus::Aborted});
+  active_.reset();
+  planned_.clear();
+  state_.busy = false;
+}
+
+void RobotSimulator::drainQueue(std::vector<RobotAck>& acks) {
+  for (const auto& c : queue_) acks.push_back({c.id, AckStatus::Aborted});
+  queue_.clear();
+}
+
+void RobotSimulator::planAhead(std::vector<RobotAck>& acks) {
+  while (!queue_.empty() && planned_.size() < options_.advance) {
+    const RobotCommand cmd = queue_.front();
+    queue_.pop_front();
+    const AxisArray& start =
+        !planned_.empty() ? planned_.back().target_axes : (active_ ? active_->target_axes : state_.axes);
+    ActiveMotion m;
+    std::optional<std::string> why = validate(cmd);
+    if (!why) why = plan(cmd, start, m);
+    if (why) {
+      log("command #" + std::to_string(cmd.id) + " rejected: " + *why);
+      acks.push_back({cmd.id, AckStatus::Rejected});
+      // same as ros_reject(): inside an approximated sequence the robot brakes,
+      // planned exact motions finish; the queue is always dropped
+      const bool open = !planned_.empty() ? planned_.back().command.approx_mm > 0.0
+                                          : (active_ && active_->command.approx_mm > 0.0);
+      if (open) stopAll(acks);
+      drainQueue(acks);
+      return;
+    }
+    if ((cmd.tool != 0 || cmd.base != 0) && !warned_tool_base_) {
+      warned_tool_base_ = true;
+      log("note: the simulator ignores TOOL_DATA/BASE_DATA - poses are flange in robot base");
+    }
+    planned_.push_back(m);
+    state_.busy = true;
+    acks.push_back({cmd.id, AckStatus::Accepted});
+  }
+}
+
+bool RobotSimulator::activateNext(std::vector<RobotAck>& acks) {
+  if (planned_.empty()) return false;
+  ActiveMotion next = planned_.front();
+  planned_.pop_front();
+  // after an approximation the motion starts where the previous one was left
+  ActiveMotion m;
+  if (const auto why = plan(next.command, state_.axes, m)) {
+    log("command #" + std::to_string(next.command.id) + " cannot start from the blend point: " + *why);
+    acks.push_back({next.command.id, AckStatus::Aborted});
+    stopAll(acks);
+    drainQueue(acks);
+    return false;
+  }
+  active_ = m;
+  state_.busy = true;
+  state_.active_command_id = m.command.id;
+  return true;
+}
+
+double RobotSimulator::remainingDistanceMm(const ActiveMotion& m) const {
+  const Frame now = forwardKinematics(options_.model, state_.axes);
+  const Frame end = m.linear ? m.command.pose : forwardKinematics(options_.model, m.target_axes);
+  const double dx = end.x - now.x, dy = end.y - now.y, dz = end.z - now.z;
+  return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
 void RobotSimulator::motionLoop() {
   constexpr auto kTick = 5ms;
   auto last = Clock::now();
@@ -285,36 +359,18 @@ void RobotSimulator::motionLoop() {
 
       if (abort_requested_) {
         abort_requested_ = false;
-        if (active_) acks.push_back({active_->command.id, AckStatus::Aborted});
-        active_.reset();
-        queue_.clear();
-        state_.busy = false;
+        stopAll(acks);
+        drainQueue(acks);
       }
 
-      if (!active_ && !queue_.empty()) {
-        const RobotCommand cmd = queue_.front();
-        queue_.pop_front();
-        ActiveMotion m;
-        std::optional<std::string> why = validate(cmd);
-        if (!why) why = plan(cmd, m);
-        if (why) {
-          log("command #" + std::to_string(cmd.id) + " rejected: " + *why);
-          acks.push_back({cmd.id, AckStatus::Rejected});
-        } else {
-          if ((cmd.tool != 0 || cmd.base != 0) && !warned_tool_base_) {
-            warned_tool_base_ = true;
-            log("note: the simulator ignores TOOL_DATA/BASE_DATA - poses are flange in robot base");
-          }
-          active_ = m;
-          state_.busy = true;
-          state_.active_command_id = cmd.id;
-          acks.push_back({cmd.id, AckStatus::Accepted});
-        }
-      }
+      planAhead(acks);
+      if (!active_) activateNext(acks);
 
       if (active_ && state_.drives_ready) {
         auto& m = *active_;
-        m.progress = std::min(1.0, m.progress + dt * (state_.override_percent / 100.0) / m.duration_s);
+        if (!m.waiting) {
+          m.progress = std::min(1.0, m.progress + dt * (state_.override_percent / 100.0) / m.duration_s);
+        }
         const double s = m.progress;
         if (m.linear) {
           const Frame pose = linearPose(m, s);
@@ -325,11 +381,24 @@ void RobotSimulator::motionLoop() {
           }
         }
         state_.tcp = forwardKinematics(options_.model, state_.axes);
-        if (m.progress >= 1.0) {
+
+        const bool approximated = m.command.approx_mm > 0.0;
+        const bool in_blend_zone =
+            approximated && (m.progress >= 1.0 || (m.progress >= 0.5 && remainingDistanceMm(m) <= m.command.approx_mm));
+        if (in_blend_zone) {
+          if (!planned_.empty()) {
+            acks.push_back({m.command.id, AckStatus::Done});
+            active_.reset();
+            activateNext(acks);
+          } else {
+            m.waiting = true;  // like the KRC: wait at the start of the approximation arc
+          }
+        } else if (!approximated && m.progress >= 1.0) {
           acks.push_back({m.command.id, AckStatus::Done});
           active_.reset();
-          state_.busy = false;
+          activateNext(acks);
         }
+        state_.busy = active_.has_value() || !planned_.empty();
       }
     }
     for (const auto& ack : acks) sendAck(ack.id, ack.status);

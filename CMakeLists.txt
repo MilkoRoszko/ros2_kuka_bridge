@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(kuka_agilus_bridge VERSION 0.1.0 LANGUAGES C CXX)
+project(kuka_agilus_bridge VERSION 0.3.0 LANGUAGES C CXX)
 
 # ---------------------------------------------------------------------------
 # Build modes
@@ -37,6 +37,7 @@ if(KUKA_WITH_ROS2)
     find_package(std_msgs REQUIRED)
     find_package(std_srvs REQUIRED)
     find_package(diagnostic_msgs REQUIRED)
+    find_package(trajectory_msgs REQUIRED)
     set(KUKA_HAVE_ROS2 ON)
     message(STATUS "ROS 2 found ($ENV{ROS_DISTRO}) - building ROS 2 interface")
   else()

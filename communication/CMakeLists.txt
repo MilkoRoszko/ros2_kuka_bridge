@@ -58,6 +58,7 @@ if(KUKA_HAVE_ROS2)
     ${std_msgs_TARGETS}
     ${std_srvs_TARGETS}
     ${diagnostic_msgs_TARGETS}
+    ${trajectory_msgs_TARGETS}
   )
   target_compile_options(kuka_ros PRIVATE ${KUKA_WARNINGS})
   target_compile_definitions(kuka_ros PUBLIC KUKA_BRIDGE_WITH_ROS2=1)

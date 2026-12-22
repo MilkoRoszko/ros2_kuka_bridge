@@ -104,6 +104,9 @@ bool loadConfigFile(const std::string& path, BridgeConfig& cfg, std::string* err
       {"default_lin_velocity_mm_s", [&](const std::string& v) { return parseDouble(v, cfg.default_lin_velocity_mm_s); }},
       {"default_tool", [&](const std::string& v) { return parseInt(v, cfg.default_tool); }},
       {"default_base", [&](const std::string& v) { return parseInt(v, cfg.default_base); }},
+      {"max_approx_mm", [&](const std::string& v) { return parseDouble(v, cfg.max_approx_mm); }},
+      {"default_approx_mm", [&](const std::string& v) { return parseDouble(v, cfg.default_approx_mm); }},
+      {"max_sequence_length", [&](const std::string& v) { return parseInt(v, cfg.max_sequence_length); }},
       {"joint_names", [&](const std::string& v) { return parseStringList(v, cfg.joint_names); }},
       {"base_frame_id", [&](const std::string& v) { cfg.base_frame_id = unquote(v); return true; }},
       {"accept_motion_commands", [&](const std::string& v) { return parseBool(v, cfg.accept_motion_commands); }},
@@ -147,6 +150,10 @@ std::string validate(const BridgeConfig& c) {
   if (c.joint_names.size() != 6) return "joint_names must contain exactly 6 names";
   if (c.default_tool < 0 || c.default_tool > 16) return "default_tool must be 0..16";
   if (c.default_base < 0 || c.default_base > 32) return "default_base must be 0..32";
+  if (c.max_approx_mm < 0.0) return "max_approx_mm must be >= 0";
+  if (c.default_approx_mm < 0.0 || c.default_approx_mm > c.max_approx_mm)
+    return "default_approx_mm must be in [0, max_approx_mm]";
+  if (c.max_sequence_length < 1) return "max_sequence_length must be >= 1";
   return {};
 }
 

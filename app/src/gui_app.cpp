@@ -45,6 +45,7 @@ ImVec4 channelColor(ChannelState s) {
 
 ImVec4 statusColor(CommandStatus s) {
   switch (s) {
+    case CommandStatus::Queued: return kGrey;
     case CommandStatus::Sent: return kGrey;
     case CommandStatus::Accepted: return kYellow;
     case CommandStatus::Done: return kGreen;
@@ -83,6 +84,7 @@ GuiApp::GuiApp(BridgeConfig config, std::string config_path)
   lin_velocity_ = static_cast<float>(config_.default_lin_velocity_mm_s);
   tool_ = config_.default_tool;
   base_ = config_.default_base;
+  seq_approx_mm_ = static_cast<float>(config_.default_approx_mm);
 
   client_->setLogCallback([this](LogLevel level, const std::string& msg) { addLog(level, msg); });
   addLog(LogLevel::Info, "config: " + (config_path_.empty() ? std::string("<built-in defaults>") : config_path_));
@@ -159,11 +161,11 @@ void GuiApp::stopSimulator() {
 // Every panel is a BeginChild() inside it, laid out like this:
 //
 //   +------------+-----------------+-----------------+
-//   | Connection |                 | Commands        |
-//   +------------+     Motion      |                 |
-//   | Robot state|                 +-----------------+
-//   +------------+-----------------+ ROS 2           |
-//   | Log                          |                 |
+//   | Connection |                 | Sequence        |
+//   +------------+     Motion      +-----------------+
+//   | Robot state|                 | Commands        |
+//   +------------+-----------------+-----------------+
+//   | Log                          | ROS 2           |
 //   +------------------------------+-----------------+
 
 void GuiApp::draw() {
@@ -214,11 +216,15 @@ void GuiApp::draw() {
     ImGui::SameLine();
     ImGui::BeginGroup();
 #ifdef KUKA_BRIDGE_WITH_ROS2
-    const float h_cmd = std::floor(rows_h * 0.44f);
+    const float h_seq = std::floor(rows_h * 0.42f);
+    const float h_cmd = std::floor(rows_h * 0.30f);
+    panel("Sequence", ImVec2(w_right, h_seq), [this] { drawSequenceWindow(); });
     panel("Commands", ImVec2(w_right, h_cmd), [this] { drawCommandsWindow(); });
-    panel("ROS 2", ImVec2(w_right, rows_h - h_cmd), [this] { drawRosWindow(); });
+    panel("ROS 2", ImVec2(w_right, rows_h - h_seq - h_cmd - sy), [this] { drawRosWindow(); });
 #else
-    panel("Commands", ImVec2(w_right, rows_h + sy), [this] { drawCommandsWindow(); });
+    const float h_seq = std::floor(rows_h * 0.55f);
+    panel("Sequence", ImVec2(w_right, h_seq), [this] { drawSequenceWindow(); });
+    panel("Commands", ImVec2(w_right, rows_h - h_seq), [this] { drawCommandsWindow(); });
 #endif
     ImGui::EndGroup();
   }
@@ -371,6 +377,18 @@ void GuiApp::reportSend(const SendResult& result, const char* what) {
   if (!result.ok) addLog(LogLevel::Error, std::string(what) + " not sent: " + result.error);
 }
 
+SendResult GuiApp::sendSingle(CommandType type, const AxisArray& axes, const Frame& pose, double velocity) {
+  RobotCommand c;
+  c.type = type;
+  c.velocity = velocity;
+  c.tool = tool_;
+  c.base = base_;
+  c.axes = axes;
+  c.pose = pose;
+  c.approx_mm = static_cast<double>(approx_mm_);
+  return client_->send(c);
+}
+
 void GuiApp::drawAbortButton() {
   ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.10f, 0.10f, 1.0f));
   ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.90f, 0.15f, 0.15f, 1.0f));
@@ -408,7 +426,25 @@ void GuiApp::drawMotionWindow() {
   }
 
   const bool can_move = motionAllowed();
-  const bool can_jog = can_move && state.has_value() && client_->inflightCount() == 0;
+  // Jog targets are "last reported position + step". If the state stream has
+  // stopped (channel still open), that position may be outdated and the robot
+  // would move further than one step - so jogging needs a fresh state.
+  const bool state_fresh = client_->isStateFresh();
+  const bool can_jog = can_move && state.has_value() && state_fresh && client_->inflightCount() == 0;
+  if (can_move && !state_fresh) ImGui::TextColored(kYellow, "Robot state is stale - jog locked");
+
+  // --- approximation of single commands (jog is always an exact stop) ---
+  ImGui::SetNextItemWidth(200);
+  ImGui::SliderFloat("Approximation [mm]", &approx_mm_, 0.0f, static_cast<float>(config_.max_approx_mm), "%.0f");
+  if (ImGui::IsItemHovered()) {
+    ImGui::SetTooltip("0 = exact stop at the target.\n> 0 = C_DIS: the robot does not stop, it blends into the NEXT\n"
+                      "command and waits at the blend point until that command arrives.\n"
+                      "Send the last point with 0. Jog buttons always stop exactly.");
+  }
+  if (approx_mm_ > 0.0f) {
+    ImGui::SameLine();
+    ImGui::TextColored(kYellow, "next command required");
+  }
 
   // --- axis target ---
   ImGui::SeparatorText("Axis target (PTP)");
@@ -452,7 +488,7 @@ void GuiApp::drawMotionWindow() {
   if (ImGui::Button("Send PTP (axes)")) {
     AxisArray target{};
     for (std::size_t i = 0; i < kNumAxes; ++i) target[i] = axis_target_[i];
-    reportSend(client_->moveAxisPtp(target, static_cast<double>(ptp_velocity_), tool_, base_), "PTP axes");
+    reportSend(sendSingle(CommandType::PtpAxis, target, Frame{}, static_cast<double>(ptp_velocity_)), "PTP axes");
   }
   ImGui::EndDisabled();
 
@@ -509,11 +545,11 @@ void GuiApp::drawMotionWindow() {
   const Frame target{cart_target_[0], cart_target_[1], cart_target_[2],
                      cart_target_[3], cart_target_[4], cart_target_[5]};
   if (ImGui::Button("Send PTP (cart)")) {
-    reportSend(client_->moveCartPtp(target, static_cast<double>(ptp_velocity_), tool_, base_), "PTP cart");
+    reportSend(sendSingle(CommandType::PtpCart, AxisArray{}, target, static_cast<double>(ptp_velocity_)), "PTP cart");
   }
   ImGui::SameLine();
   if (ImGui::Button("Send LIN")) {
-    reportSend(client_->moveCartLin(target, static_cast<double>(lin_velocity_), tool_, base_), "LIN");
+    reportSend(sendSingle(CommandType::LinCart, AxisArray{}, target, static_cast<double>(lin_velocity_)), "LIN");
   }
   ImGui::EndDisabled();
 }
@@ -521,18 +557,21 @@ void GuiApp::drawMotionWindow() {
 // ----------------------------------------------------------------- commands
 
 void GuiApp::drawCommandsWindow() {
-  ImGui::Text("In flight: %zu / %d", client_->inflightCount(), config_.max_inflight_commands);
+  ImGui::Text("On robot: %zu / %d   queued on PC: %zu", client_->onRobotCount(), config_.max_inflight_commands,
+              client_->queuedCount());
   const auto records = client_->recentCommands(100);
   const auto now = std::chrono::steady_clock::now();
   const ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
                                 ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingFixedFit;
-  if (ImGui::BeginTable("commands", 6, flags, ImVec2(0.0f, 0.0f))) {
+  if (ImGui::BeginTable("commands", 7, flags, ImVec2(0.0f, 0.0f))) {
     ImGui::TableSetupScrollFreeze(0, 1);
-    ImGui::TableSetupColumn("#");
-    ImGui::TableSetupColumn("Type");
-    ImGui::TableSetupColumn("Vel");
-    ImGui::TableSetupColumn("Status");
-    ImGui::TableSetupColumn("Age [s]");
+    const float cw = ImGui::CalcTextSize("0").x;  // monospace-ish width of one character
+    ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, 5.0f * cw);
+    ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 9.0f * cw);
+    ImGui::TableSetupColumn("Vel", ImGuiTableColumnFlags_WidthFixed, 9.0f * cw);
+    ImGui::TableSetupColumn("Apo", ImGuiTableColumnFlags_WidthFixed, 4.0f * cw);
+    ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, 9.0f * cw);
+    ImGui::TableSetupColumn("Age [s]", ImGuiTableColumnFlags_WidthFixed, 7.0f * cw);
     ImGui::TableSetupColumn("Detail", ImGuiTableColumnFlags_WidthStretch);
     ImGui::TableHeadersRow();
     for (auto it = records.rbegin(); it != records.rend(); ++it) {
@@ -544,6 +583,9 @@ void GuiApp::drawCommandsWindow() {
       ImGui::TableNextColumn();
       ImGui::Text("%.0f%s", it->command.velocity, it->command.type == CommandType::LinCart ? " mm/s" : " %");
       ImGui::TableNextColumn();
+      if (it->command.approx_mm > 0.0) ImGui::Text("%.0f", it->command.approx_mm);
+      else ImGui::TextDisabled("-");
+      ImGui::TableNextColumn();
       ImGui::TextColored(statusColor(it->status), "%s", toString(it->status));
       ImGui::TableNextColumn();
       ImGui::Text("%.1f", std::chrono::duration<double>(now - it->sent_at).count());
@@ -552,6 +594,174 @@ void GuiApp::drawCommandsWindow() {
     }
     ImGui::EndTable();
   }
+}
+
+// ----------------------------------------------------------------- sequence
+//
+// A list of points executed as ONE continuous motion: every point except the
+// last is approximated (C_DIS), the client streams the points to the robot.
+
+void GuiApp::drawSequenceWindow() {
+  const auto state = client_->latestState();
+  const bool can_move = motionAllowed();
+  const std::size_t queued = client_->queuedCount();
+
+  // --- add points ---
+  ImGui::TextDisabled("Add point:");
+  ImGui::SameLine();
+  ImGui::BeginDisabled(!state);
+  if (ImGui::SmallButton("actual axes (PTP)") && state) {
+    Waypoint w;
+    w.type = CommandType::PtpAxis;
+    w.axes = state->axes;
+    w.velocity = static_cast<double>(ptp_velocity_);
+    w.tool = tool_;
+    w.base = base_;
+    waypoints_.push_back(w);
+  }
+  ImGui::SameLine();
+  const bool tcp_ok = state && state->tool >= 0 && state->base >= 0;
+  ImGui::BeginDisabled(!tcp_ok);
+  if (ImGui::SmallButton("actual TCP (LIN)") && tcp_ok) {
+    Waypoint w;
+    w.type = CommandType::LinCart;
+    w.pose = state->tcp;
+    w.velocity = static_cast<double>(lin_velocity_);
+    w.tool = state->tool;
+    w.base = state->base;
+    waypoints_.push_back(w);
+  }
+  ImGui::EndDisabled();
+  ImGui::EndDisabled();
+  if (ImGui::SmallButton("axis target (PTP)")) {
+    Waypoint w;
+    w.type = CommandType::PtpAxis;
+    for (std::size_t i = 0; i < kNumAxes; ++i) w.axes[i] = axis_target_[i];
+    w.velocity = static_cast<double>(ptp_velocity_);
+    w.tool = tool_;
+    w.base = base_;
+    waypoints_.push_back(w);
+  }
+  ImGui::SameLine();
+  for (const auto type : {CommandType::PtpCart, CommandType::LinCart}) {
+    const bool lin = type == CommandType::LinCart;
+    if (ImGui::SmallButton(lin ? "Cartesian target (LIN)" : "Cartesian target (PTP)")) {
+      Waypoint w;
+      w.type = type;
+      w.pose = Frame{cart_target_[0], cart_target_[1], cart_target_[2], cart_target_[3], cart_target_[4], cart_target_[5]};
+      w.velocity = static_cast<double>(lin ? lin_velocity_ : ptp_velocity_);
+      w.tool = tool_;
+      w.base = base_;
+      waypoints_.push_back(w);
+    }
+    if (!lin) ImGui::SameLine();
+  }
+  if (ImGui::IsItemHovered()) ImGui::SetTooltip("Targets, velocity, tool and base are taken from the Motion panel");
+
+  // --- list ---
+  const ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+                                ImGuiTableFlags_SizingFixedFit;
+  const float list_h = std::max(ImGui::GetContentRegionAvail().y - 4.5f * ImGui::GetFrameHeightWithSpacing(), 60.0f);
+  int move_from = -1, move_to = -1, remove = -1;
+  if (ImGui::BeginTable("waypoints", 5, flags, ImVec2(0.0f, list_h))) {
+    ImGui::TableSetupScrollFreeze(0, 1);
+    ImGui::TableSetupColumn("#");
+    ImGui::TableSetupColumn("Type");
+    ImGui::TableSetupColumn("Target", ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableSetupColumn("Vel");
+    ImGui::TableSetupColumn("");
+    ImGui::TableHeadersRow();
+    for (int i = 0; i < static_cast<int>(waypoints_.size()); ++i) {
+      const Waypoint& w = waypoints_[static_cast<std::size_t>(i)];
+      ImGui::PushID(i);
+      ImGui::TableNextRow();
+      ImGui::TableNextColumn();
+      ImGui::Text("%d", i + 1);
+      ImGui::TableNextColumn();
+      ImGui::TextUnformatted(toString(w.type));
+      ImGui::TableNextColumn();
+      if (w.type == CommandType::PtpAxis) {
+        ImGui::Text("%.1f %.1f %.1f %.1f %.1f %.1f", w.axes[0], w.axes[1], w.axes[2], w.axes[3], w.axes[4], w.axes[5]);
+      } else {
+        ImGui::Text("X%.1f Y%.1f Z%.1f A%.1f B%.1f C%.1f  T%d B%d", w.pose.x, w.pose.y, w.pose.z, w.pose.a, w.pose.b,
+                    w.pose.c, w.tool, w.base);
+      }
+      ImGui::TableNextColumn();
+      ImGui::Text("%.0f%s", w.velocity, w.type == CommandType::LinCart ? " mm/s" : " %");
+      ImGui::TableNextColumn();
+      if (ImGui::SmallButton("^") && i > 0) {
+        move_from = i;
+        move_to = i - 1;
+      }
+      ImGui::SameLine();
+      if (ImGui::SmallButton("v") && i + 1 < static_cast<int>(waypoints_.size())) {
+        move_from = i;
+        move_to = i + 1;
+      }
+      ImGui::SameLine();
+      if (ImGui::SmallButton("x")) remove = i;
+      ImGui::PopID();
+    }
+    ImGui::EndTable();
+  }
+  if (move_from >= 0) std::swap(waypoints_[static_cast<std::size_t>(move_from)], waypoints_[static_cast<std::size_t>(move_to)]);
+  if (remove >= 0) waypoints_.erase(waypoints_.begin() + remove);
+
+  // --- run ---
+  ImGui::SetNextItemWidth(160);
+  ImGui::SliderFloat("Approx. [mm]##seq", &seq_approx_mm_, 0.0f, static_cast<float>(config_.max_approx_mm), "%.0f");
+  if (ImGui::IsItemHovered()) {
+    ImGui::SetTooltip("C_DIS distance for every point except the last one (always an exact stop).\n0 = stop at every point.");
+  }
+  ImGui::SameLine();
+  ImGui::SetNextItemWidth(90);
+  ImGui::InputInt("Repeat", &seq_repeat_);
+  seq_repeat_ = std::clamp(seq_repeat_, 1, 100);
+  if (config_.max_inflight_commands < 2 && seq_approx_mm_ > 0.0f) {
+    ImGui::TextColored(kYellow, "max_inflight_commands < 2: points will not be blended");
+  }
+
+  ImGui::BeginDisabled(!can_move || waypoints_.empty() || queued > 0);
+  if (ImGui::Button("Run sequence")) runSequence();
+  ImGui::EndDisabled();
+  ImGui::SameLine();
+  ImGui::BeginDisabled(waypoints_.empty());
+  if (ImGui::Button("Clear list")) waypoints_.clear();
+  ImGui::EndDisabled();
+
+  if (last_sequence_id_ != 0) {
+    if (const auto p = client_->sequenceProgress(last_sequence_id_)) {
+      ImGui::SameLine();
+      char overlay[64];
+      std::snprintf(overlay, sizeof(overlay), "%d / %d%s", p->done, p->total, p->failed > 0 ? "  FAILED" : "");
+      if (p->failed > 0) ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.75f, 0.15f, 0.15f, 1.0f));
+      ImGui::ProgressBar(p->total > 0 ? static_cast<float>(p->done + p->failed) / static_cast<float>(p->total) : 0.0f,
+                         ImVec2(-1.0f, 0.0f), overlay);
+      if (p->failed > 0) ImGui::PopStyleColor();
+    }
+  }
+}
+
+void GuiApp::runSequence() {
+  std::vector<RobotCommand> commands;
+  for (int r = 0; r < seq_repeat_; ++r) {
+    for (const Waypoint& w : waypoints_) {
+      RobotCommand c;
+      c.type = w.type;
+      c.velocity = w.velocity;
+      c.tool = w.tool;
+      c.base = w.base;
+      c.axes = w.axes;
+      c.pose = w.pose;
+      commands.push_back(c);
+    }
+  }
+  const auto result = client_->sendSequence(std::move(commands), static_cast<double>(seq_approx_mm_));
+  if (!result.ok) {
+    addLog(LogLevel::Error, "sequence not started: " + result.error);
+    return;
+  }
+  last_sequence_id_ = result.sequence_id;
 }
 
 // ---------------------------------------------------------------------- log
@@ -613,6 +823,8 @@ void GuiApp::drawRosWindow() {
   ImGui::BulletText("sub %s/joint_command  (sensor_msgs/JointState)", ns.c_str());
   ImGui::BulletText("sub %s/pose_command  (PoseStamped -> LIN)", ns.c_str());
   ImGui::BulletText("sub %s/pose_command_ptp  (PoseStamped -> PTP)", ns.c_str());
+  ImGui::BulletText("sub %s/joint_trajectory  (JointTrajectory -> blended PTP)", ns.c_str());
+  ImGui::BulletText("sub %s/pose_path  (PoseArray -> blended LIN)", ns.c_str());
   ImGui::BulletText("sub %s/override  (std_msgs/Int32)", ns.c_str());
   ImGui::BulletText("srv %s/abort  (std_srvs/Trigger)", ns.c_str());
   ImGui::BulletText("srv %s/enable_motion  (std_srvs/SetBool)", ns.c_str());

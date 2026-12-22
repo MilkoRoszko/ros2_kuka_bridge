@@ -4,6 +4,15 @@
 // controller: two TCP servers (state + commands), a FIFO command queue with
 // the EKI memory limit, acknowledgements, override and abort.
 //
+// Continuous motion like the KRL program: up to `advance` commands are read,
+// validated and planned ahead of the running motion (ACCEPTED is sent then).
+// A command with Apo > 0 is left when the TCP is closer than Apo to its end
+// point (and past half of the motion) - DONE is sent and the next planned
+// motion starts from there, which cuts the corner. Without a planned
+// successor the robot waits at that point, like the KRC at the start of the
+// approximation arc. A rejected command drops the queue (ABORTED for each
+// record) and, inside an approximated sequence, also stops the robot.
+//
 // Motion uses the KR 6 R900 sixx kinematics (same chain as the URDF):
 //   PTP_AXIS  joint interpolation
 //   PTP_CART  inverse kinematics (solution closest to the current axes),
@@ -21,6 +30,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "kuka_bridge/kinematics.hpp"
 #include "kuka_bridge/kuka_math.hpp"
@@ -39,6 +49,7 @@ class RobotSimulator {
     double max_axis_speed_deg_s = 300.0;        // all axes, at 100 %
     double max_orientation_speed_deg_s = 180.0; // LIN orientation change
     std::size_t queue_limit = 16;               // EKI BUFFERING Limit
+    std::size_t advance = 3;                    // $ADVANCE
     KinematicModel model = KinematicModel::kr6R900Sixx();  // limits = software limit switches
     AxisArray home{0.0, -90.0, 90.0, 0.0, 0.0, 0.0};
   };
@@ -70,6 +81,7 @@ class RobotSimulator {
     Quaternion start_q, end_q; // LIN
     double duration_s = 0.0;   // at 100 % override
     double progress = 0.0;     // 0..1
+    bool waiting = false;      // approximated, no successor planned yet
   };
 
   void stateServerLoop();
@@ -77,9 +89,15 @@ class RobotSimulator {
   void motionLoop();
   void sendAck(int id, AckStatus status);
   std::optional<std::string> validate(const RobotCommand& cmd) const;
-  // Plans the motion (IK, path check). Returns an error text if impossible.
-  std::optional<std::string> plan(const RobotCommand& cmd, ActiveMotion& motion) const;
+  // Plans the motion from `start` (IK, path check). Returns an error text if impossible.
+  std::optional<std::string> plan(const RobotCommand& cmd, const AxisArray& start, ActiveMotion& motion) const;
   Frame linearPose(const ActiveMotion& m, double s) const;
+  // The following run with mutex_ held and collect acknowledgements.
+  void planAhead(std::vector<RobotAck>& acks);
+  void stopAll(std::vector<RobotAck>& acks);   // brake: everything planned is aborted
+  void drainQueue(std::vector<RobotAck>& acks);
+  bool activateNext(std::vector<RobotAck>& acks);
+  double remainingDistanceMm(const ActiveMotion& m) const;
   void log(const std::string& msg) const;
 
   Options options_;
@@ -94,8 +112,9 @@ class RobotSimulator {
 
   mutable std::mutex mutex_;  // guards everything below
   RobotState state_;
-  std::deque<RobotCommand> queue_;
-  std::optional<ActiveMotion> active_;
+  std::deque<RobotCommand> queue_;        // EKI memory (not read yet)
+  std::deque<ActiveMotion> planned_;      // advance run (accepted, not started)
+  std::optional<ActiveMotion> active_;    // main run
   bool abort_requested_ = false;
   bool warned_tool_base_ = false;
 
