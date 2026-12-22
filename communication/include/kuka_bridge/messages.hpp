@@ -64,6 +64,7 @@ struct RobotCommand {
   double approx_mm = 0.0;  // Apo: 0 = exact stop, > 0 = approximation distance (C_DIS) [mm]
   AxisArray axes{};        // used by PtpAxis
   Frame pose;              // used by PtpCart / LinCart
+  bool quiet = false;      // PC only (not sent): log answers at debug level (teleop stream)
 };
 
 // Accepted = validated and planned by the robot's advance run (the motion may

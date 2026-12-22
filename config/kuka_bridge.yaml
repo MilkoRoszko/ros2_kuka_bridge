@@ -30,6 +30,13 @@ kuka_bridge:
     default_approx_mm: 10.0        # sequences: every point except the last (always exact)
     max_sequence_length: 500       # points per sequence (streamed from a PC-side queue)
 
+    # --- gamepad teleoperation (GUI only) - speeds at full stick and 100 % speed scale ---
+    teleop_max_lin_mm_s: 50.0      # also limited by max_lin_velocity_mm_s
+    teleop_max_rot_deg_s: 15.0
+    teleop_max_axis_deg_s: 15.0
+    teleop_segment_ms: 150         # one motion segment; shorter = faster reaction, more load on EKI
+    teleop_lookahead: 3            # segments on the robot at once; 2 = faster reaction, may stutter
+
     # --- ROS 2 ---
     joint_names: ["joint_a1", "joint_a2", "joint_a3", "joint_a4", "joint_a5", "joint_a6"]
     base_frame_id: "base_link"

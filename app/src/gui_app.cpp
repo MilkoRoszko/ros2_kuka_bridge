@@ -66,6 +66,20 @@ ImVec4 levelColor(LogLevel l) {
   return kRed;
 }
 
+// -1..1 shown as a bar growing from the middle of the cell.
+void deflectionBar(float value) {
+  const ImVec2 pos = ImGui::GetCursorScreenPos();
+  const ImVec2 size(ImGui::GetContentRegionAvail().x, ImGui::GetTextLineHeight());
+  const float mid = pos.x + size.x * 0.5f;
+  const float end = mid + size.x * 0.5f * std::clamp(value, -1.0f, 1.0f);
+  ImDrawList* draw = ImGui::GetWindowDrawList();
+  draw->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), ImGui::GetColorU32(ImGuiCol_FrameBg));
+  draw->AddRectFilled(ImVec2(std::min(mid, end), pos.y), ImVec2(std::max(mid, end), pos.y + size.y),
+                      ImGui::GetColorU32(ImGuiCol_SliderGrabActive));
+  draw->AddLine(ImVec2(mid, pos.y), ImVec2(mid, pos.y + size.y), ImGui::GetColorU32(ImGuiCol_TextDisabled));
+  ImGui::Dummy(size);
+}
+
 void statusDot(const ImVec4& color) {
   ImGui::TextColored(color, "%s", "(*)");
   ImGui::SameLine();
@@ -87,12 +101,15 @@ GuiApp::GuiApp(BridgeConfig config, std::string config_path)
   seq_approx_mm_ = static_cast<float>(config_.default_approx_mm);
 
   client_->setLogCallback([this](LogLevel level, const std::string& msg) { addLog(level, msg); });
+  teleop_settings_ = TeleopSettings::fromConfig(config_);
+  teleop_ = std::make_unique<Teleop>(client_, [this](LogLevel level, const std::string& msg) { addLog(level, msg); });
   addLog(LogLevel::Info, "config: " + (config_path_.empty() ? std::string("<built-in defaults>") : config_path_));
 }
 
 GuiApp::~GuiApp() { shutdown(); }
 
 void GuiApp::shutdown() {
+  teleop_.reset();  // brakes a running teleop motion - needs the connection
   if (client_) {
     client_->disconnect();
     client_->setLogCallback(nullptr);
@@ -170,6 +187,7 @@ void GuiApp::stopSimulator() {
 
 void GuiApp::draw() {
   handleShortcuts();
+  updateTeleop();
   drawMenuBar();
 
   const ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -371,7 +389,9 @@ void GuiApp::drawStateWindow() {
 
 // ------------------------------------------------------------------- motion
 
-bool GuiApp::motionAllowed() const { return motion_armed_ && client_->isConnected(); }
+bool GuiApp::motionAllowed() const {
+  return motion_armed_ && client_->isConnected() && !(teleop_ && teleop_->moving());
+}
 
 void GuiApp::reportSend(const SendResult& result, const char* what) {
   if (!result.ok) addLog(LogLevel::Error, std::string(what) + " not sent: " + result.error);
@@ -433,6 +453,20 @@ void GuiApp::drawMotionWindow() {
   const bool can_jog = can_move && state.has_value() && state_fresh && client_->inflightCount() == 0;
   if (can_move && !state_fresh) ImGui::TextColored(kYellow, "Robot state is stale - jog locked");
 
+  if (ImGui::BeginTabBar("motion_tabs")) {
+    if (ImGui::BeginTabItem("Manual")) {
+      drawManualTab(state, can_move, can_jog);
+      ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem("Gamepad")) {
+      drawGamepadTab();
+      ImGui::EndTabItem();
+    }
+    ImGui::EndTabBar();
+  }
+}
+
+void GuiApp::drawManualTab(const std::optional<RobotState>& state, bool can_move, bool can_jog) {
   // --- approximation of single commands (jog is always an exact stop) ---
   ImGui::SetNextItemWidth(200);
   ImGui::SliderFloat("Approximation [mm]", &approx_mm_, 0.0f, static_cast<float>(config_.max_approx_mm), "%.0f");
@@ -552,6 +586,113 @@ void GuiApp::drawMotionWindow() {
     reportSend(sendSingle(CommandType::LinCart, AxisArray{}, target, static_cast<double>(lin_velocity_)), "LIN");
   }
   ImGui::EndDisabled();
+}
+
+// ------------------------------------------------------------------ gamepad
+
+void GuiApp::updateTeleop() {
+  if (!teleop_) return;
+  gamepad_.poll();
+
+  if (gamepad_.pressed(Gamepad::B) && client_->running()) {  // also without teleop
+    std::string err;
+    if (!client_->abort(&err)) addLog(LogLevel::Error, "abort failed: " + err);
+  }
+  if (teleop_on_) {
+    TeleopSettings& s = teleop_settings_;
+    if (gamepad_.pressed(Gamepad::Y)) s.mode = s.mode == TeleopMode::Axis ? TeleopMode::Cartesian : TeleopMode::Axis;
+    if (gamepad_.pressed(Gamepad::X)) s.frame = s.frame == TeleopFrame::Base ? TeleopFrame::Tool : TeleopFrame::Base;
+    if (gamepad_.pressed(Gamepad::DpadUp)) s.speed_scale = std::min(1.0, s.speed_scale + 0.1);
+    if (gamepad_.pressed(Gamepad::DpadDown)) s.speed_scale = std::max(0.1, s.speed_scale - 0.1);
+  }
+  teleop_settings_.enabled = teleop_on_ && motion_armed_;
+  teleop_->setSettings(teleop_settings_);
+  teleop_->setInput(gamepad_.teleopInput(teleop_settings_.mode));
+}
+
+void GuiApp::drawGamepadTab() {
+  if (!teleop_) return;
+  if (gamepad_.connected()) {
+    statusDot(kGreen);
+    ImGui::TextUnformatted(gamepad_.name().c_str());
+  } else {
+    statusDot(kRed);
+    ImGui::TextUnformatted("no gamepad");
+    if (!gamepad_.unmappedName().empty()) {
+      ImGui::TextColored(kYellow, "'%s' has no gamepad mapping in GLFW", gamepad_.unmappedName().c_str());
+    }
+  }
+
+  ImGui::Checkbox("Enable gamepad teleop", &teleop_on_);
+  const TeleopStatus status = teleop_->status();
+  ImVec4 color = kGrey;
+  if (status.phase == TeleopPhase::Moving) color = kGreen;
+  else if (status.phase == TeleopPhase::Blocked) color = kYellow;
+  if (teleop_on_ && !motion_armed_) ImGui::TextColored(kYellow, "tick \"Arm motion commands\" as well");
+  else ImGui::TextColored(color, "%s", status.text.c_str());
+
+  // --- settings ---
+  TeleopSettings& s = teleop_settings_;
+  ImGui::SeparatorText("Mode");
+  if (ImGui::RadioButton("Axes A1..A6", s.mode == TeleopMode::Axis)) s.mode = TeleopMode::Axis;
+  ImGui::SameLine();
+  if (ImGui::RadioButton("Cartesian", s.mode == TeleopMode::Cartesian)) s.mode = TeleopMode::Cartesian;
+  ImGui::BeginDisabled(s.mode == TeleopMode::Axis);
+  ImGui::TextUnformatted("Directions of:");
+  ImGui::SameLine();
+  if (ImGui::RadioButton("base", s.frame == TeleopFrame::Base)) s.frame = TeleopFrame::Base;
+  ImGui::SameLine();
+  if (ImGui::RadioButton("tool", s.frame == TeleopFrame::Tool)) s.frame = TeleopFrame::Tool;
+  ImGui::EndDisabled();
+
+  int percent = static_cast<int>(std::lround(s.speed_scale * 100.0));
+  ImGui::SetNextItemWidth(200);
+  if (ImGui::SliderInt("Speed [%]", &percent, 10, 100, "%d", ImGuiSliderFlags_AlwaysClamp)) s.speed_scale = percent / 100.0;
+  if (s.mode == TeleopMode::Axis) {
+    ImGui::TextDisabled("full stick: %.1f deg/s, times the override", s.max_axis_deg_s * s.speed_scale);
+  } else {
+    ImGui::TextDisabled("full stick: %.0f mm/s, %.1f deg/s, times the override", s.max_lin_mm_s * s.speed_scale,
+                        s.max_rot_deg_s * s.speed_scale);
+  }
+
+  // --- live input + assignment ---
+  ImGui::SeparatorText("Assignment");
+  const TeleopInput in = gamepad_.teleopInput(s.mode);
+  const bool axis_mode = s.mode == TeleopMode::Axis;
+  static const char* kAxisRows[6][2] = {{"A1", "left stick  left/right"}, {"A2", "left stick  up/down"},
+                                        {"A3", "right stick  up/down"},   {"A4", "right stick  left/right"},
+                                        {"A5", "triggers  LT- / RT+"},    {"A6", "D-pad  left/right"}};
+  static const char* kCartRows[6][2] = {{"X", "left stick  up/down"},  {"Y", "left stick  left/right"},
+                                        {"Z", "right stick  up/down"}, {"A", "right stick  left/right"},
+                                        {"B", "triggers  LT- / RT+"},  {"C", "D-pad  left/right"}};
+  if (ImGui::BeginTable("assignment", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
+    ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 24.0f);
+    ImGui::TableSetupColumn("Control", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+    ImGui::TableSetupColumn("Input", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+    for (std::size_t i = 0; i < 6; ++i) {
+      ImGui::TableNextRow();
+      ImGui::TableNextColumn();
+      ImGui::TextUnformatted(axis_mode ? kAxisRows[i][0] : kCartRows[i][0]);
+      ImGui::TableNextColumn();
+      ImGui::TextUnformatted(axis_mode ? kAxisRows[i][1] : kCartRows[i][1]);
+      ImGui::TableNextColumn();
+      deflectionBar(static_cast<float>(in.axes[i]));
+    }
+    ImGui::EndTable();
+  }
+  ImGui::TextColored(in.deadman ? kGreen : kGrey, "LB / L1");
+  ImGui::SameLine(100);
+  ImGui::TextUnformatted("hold to move (deadman), release = brake");
+  ImGui::TextUnformatted("B / circle");
+  ImGui::SameLine(100);
+  ImGui::TextUnformatted("ABORT");
+  ImGui::TextUnformatted("Y / X");
+  ImGui::SameLine(100);
+  ImGui::TextUnformatted("axes/Cartesian, base/tool directions");
+  ImGui::TextUnformatted("D-pad");
+  ImGui::SameLine(100);
+  ImGui::TextUnformatted("up/down: speed +/- 10 %");
+  ImGui::TextDisabled("Not a safety function - keep the enabling switch and E-stop at hand.");
 }
 
 // ----------------------------------------------------------------- commands

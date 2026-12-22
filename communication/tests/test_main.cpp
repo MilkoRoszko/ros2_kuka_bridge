@@ -19,6 +19,7 @@
 #include "kuka_bridge/kuka_client.hpp"
 #include "kuka_bridge/kuka_math.hpp"
 #include "kuka_bridge/messages.hpp"
+#include "kuka_bridge/teleop.hpp"
 #include "kuka_bridge/xml.hpp"
 #include "robot_simulator.hpp"
 
@@ -888,6 +889,294 @@ TEST(not_connected_errors) {
   CHECK(!client.abort(&err));
   CHECK(!err.empty());
   CHECK(client.stateAge() == std::chrono::milliseconds::max());
+}
+
+// ================================================================== teleop
+
+namespace {
+
+// Real-time speeds (300 deg/s) and a teleop fed at 100 Hz like the GUI does.
+struct TeleopFixture {
+  sim::RobotSimulator sim;
+  std::shared_ptr<KukaClient> client;
+  std::unique_ptr<Teleop> teleop;
+  std::mutex mutex;
+  TeleopInput input;
+  std::atomic<bool> feeding{true};
+  std::atomic<bool> stop_feeder{false};
+  std::thread feeder;
+
+  explicit TeleopFixture(AxisArray home = {0, -90, 90, 0, 45, 0}, int state_period_ms = 20) : sim(options(home, state_period_ms)) {
+    std::string error;
+    if (!sim.start(&error)) throw std::runtime_error(error);
+    BridgeConfig cfg;
+    cfg.robot_ip = "127.0.0.1";
+    cfg.state_port = sim.statePort();
+    cfg.command_port = sim.commandPort();
+    cfg.max_inflight_commands = 4;
+    cfg.max_ptp_velocity_percent = 20.0;
+    client = std::make_shared<KukaClient>(cfg);
+    client->connect();
+    if (!waitFor([&] { return client->isConnected() && client->isStateFresh(); }, 3s)) throw std::runtime_error("no connection");
+    teleop = std::make_unique<Teleop>(client);
+    input.connected = true;
+    feeder = std::thread([this] {
+      while (!stop_feeder) {
+        if (feeding) {
+          std::lock_guard<std::mutex> lock(mutex);
+          teleop->setInput(input);
+        }
+        std::this_thread::sleep_for(10ms);
+      }
+    });
+  }
+  ~TeleopFixture() {
+    stop_feeder = true;
+    feeder.join();
+    teleop.reset();
+    client->disconnect();
+    sim.stop();
+  }
+  static sim::RobotSimulator::Options options(AxisArray home, int state_period_ms) {
+    sim::RobotSimulator::Options o;
+    o.state_port = 0;
+    o.command_port = 0;
+    o.state_period_ms = state_period_ms;
+    o.home = home;
+    return o;
+  }
+  void enable(TeleopMode mode, TeleopFrame frame = TeleopFrame::Base, double scale = 1.0) {
+    TeleopSettings s = teleop->settings();
+    s.enabled = true;
+    s.mode = mode;
+    s.frame = frame;
+    s.speed_scale = scale;
+    teleop->setSettings(s);
+    std::this_thread::sleep_for(100ms);
+  }
+  void deadman(bool on) {
+    std::lock_guard<std::mutex> lock(mutex);
+    input.deadman = on;
+  }
+  void stick(std::size_t i, double v) {
+    std::lock_guard<std::mutex> lock(mutex);
+    input.axes[i] = v;
+  }
+  void press() {  // deadman with centred sticks
+    deadman(true);
+    waitFor([&] { return teleop->status().phase == TeleopPhase::Ready && teleop->status().text == "ready"; }, 1s);
+  }
+  bool settled() { return waitFor([&] { return !teleop->moving() && client->inflightCount() == 0 && !sim.state().busy; }, 3s); }
+};
+
+double largestAxisError(const AxisArray& a, const AxisArray& b) {
+  double e = 0.0;
+  for (std::size_t i = 0; i < kNumAxes; ++i) e = std::max(e, std::abs(a[i] - b[i]));
+  return e;
+}
+
+}  // namespace
+
+TEST(teleop_stick_shape) {
+  CHECK(shapeStick(0.0) == 0.0);
+  CHECK(shapeStick(0.14) == 0.0 && shapeStick(-0.14) == 0.0);
+  CHECK_NEAR(shapeStick(1.0), 1.0, 1e-12);
+  CHECK_NEAR(shapeStick(-1.0), -1.0, 1e-12);
+  CHECK(shapeStick(0.16) > 0.0 && shapeStick(0.16) < 0.001);
+  CHECK(shapeStick(std::nan("")) == 0.0);
+}
+
+TEST(teleop_needs_deadman_and_centred_sticks) {
+  TeleopFixture fx;
+  const AxisArray start = fx.sim.state().axes;
+  fx.stick(0, 1.0);
+  fx.deadman(true);
+  std::this_thread::sleep_for(300ms);  // disabled
+  fx.enable(TeleopMode::Axis);         // deadman was already held when teleop was enabled
+  std::this_thread::sleep_for(300ms);
+  CHECK(fx.client->recentCommands().empty());
+  fx.deadman(false);
+  std::this_thread::sleep_for(100ms);
+  fx.deadman(true);  // stick not centred
+  std::this_thread::sleep_for(300ms);
+  CHECK(fx.client->recentCommands().empty());
+  CHECK(fx.teleop->status().phase == TeleopPhase::Blocked);
+  CHECK(largestAxisError(fx.sim.state().axes, start) < 1e-9);
+  fx.stick(0, 0.0);
+  std::this_thread::sleep_for(100ms);
+  fx.stick(0, 1.0);
+  CHECK(waitFor([&] { return fx.sim.state().axes[0] > start[0] + 1.0; }, 2s));
+}
+
+TEST(teleop_axis_speed_and_smooth_stop) {
+  TeleopFixture fx;
+  fx.enable(TeleopMode::Axis);
+  fx.press();
+  fx.stick(0, 1.0);
+  std::this_thread::sleep_for(700ms);
+  const double a0 = fx.sim.state().axes[0];
+  std::this_thread::sleep_for(1000ms);
+  const double a1 = fx.sim.state().axes[0];
+  std::cerr << "  axis speed " << a1 - a0 << " deg/s (set 15)\n";
+  CHECK(a1 - a0 > 10.0 && a1 - a0 < 16.0);
+  fx.stick(0, 0.0);
+  CHECK(fx.settled());
+  const double end = fx.sim.state().axes[0];
+  std::cerr << "  stop after " << end - a1 << " deg\n";
+  CHECK(end - a1 < 8.5);
+  for (const auto& r : fx.client->recentCommands(200)) CHECK(r.status == CommandStatus::Done);
+  CHECK(fx.client->recentCommands(1).back().command.approx_mm == 0.0);
+}
+
+TEST(teleop_cartesian_straight_and_continuous) {
+  TeleopFixture fx;
+  fx.enable(TeleopMode::Cartesian);
+  fx.press();
+  const Frame p0 = fx.sim.state().tcp;
+  fx.stick(1, 1.0);  // +Y
+  std::this_thread::sleep_for(700ms);
+  double y = fx.sim.state().tcp.y;
+  int standstill = 0;
+  double slowest = 1e9;
+  const double y0 = y;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int k = 0; k < 20; ++k) {
+    std::this_thread::sleep_for(50ms);
+    const double yn = fx.sim.state().tcp.y;
+    if (yn - y < 0.5) ++standstill;
+    slowest = std::min(slowest, yn - y);
+    y = yn;
+  }
+  const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  std::cerr << "  LIN speed " << (y - y0) / t << " mm/s (set 50), slowest 50 ms: " << slowest << " mm\n";
+  CHECK((y - y0) / t > 40.0 && (y - y0) / t < 56.0);
+  CHECK(standstill == 0);
+  fx.stick(1, 0.0);
+  CHECK(fx.settled());
+  const Frame p1 = fx.sim.state().tcp;
+  CHECK_NEAR(p1.x, p0.x, 0.05);
+  CHECK_NEAR(p1.z, p0.z, 0.05);
+  CHECK(angularDistanceDeg(abcToQuaternion(p0.a, p0.b, p0.c), abcToQuaternion(p1.a, p1.b, p1.c)) < 0.05);
+}
+
+TEST(teleop_rotation_keeps_tcp_and_mixes_with_translation) {
+  TeleopFixture fx;
+  fx.enable(TeleopMode::Cartesian, TeleopFrame::Tool);
+  fx.press();
+  const Frame p0 = fx.sim.state().tcp;
+  fx.stick(4, 1.0);
+  std::this_thread::sleep_for(1200ms);
+  fx.stick(4, 0.0);
+  CHECK(fx.settled());
+  const Frame p1 = fx.sim.state().tcp;
+  const double turned = angularDistanceDeg(abcToQuaternion(p0.a, p0.b, p0.c), abcToQuaternion(p1.a, p1.b, p1.c));
+  std::cerr << "  turned " << turned << " deg\n";
+  CHECK(turned > 8.0 && turned < 25.0);
+  CHECK(std::hypot(p1.x - p0.x, p1.y - p0.y, p1.z - p0.z) < 0.1);
+  // rotation -> translation without letting go of the deadman
+  fx.stick(4, -1.0);
+  std::this_thread::sleep_for(500ms);
+  fx.stick(4, 0.0);
+  fx.stick(2, 1.0);
+  std::this_thread::sleep_for(800ms);
+  fx.stick(2, 0.0);
+  CHECK(fx.settled());
+  for (const auto& r : fx.client->recentCommands(200)) CHECK(r.status == CommandStatus::Done);
+}
+
+TEST(teleop_deadman_release_brakes) {
+  TeleopFixture fx;
+  fx.enable(TeleopMode::Axis);
+  fx.press();
+  fx.stick(0, 1.0);
+  std::this_thread::sleep_for(800ms);
+  CHECK(fx.teleop->moving());
+  fx.deadman(false);
+  std::this_thread::sleep_for(100ms);
+  const AxisArray at_stop = fx.sim.state().axes;
+  std::this_thread::sleep_for(400ms);
+  CHECK(largestAxisError(fx.sim.state().axes, at_stop) < 1e-9);
+  CHECK(fx.client->inflightCount() == 0);
+  // press again and continue (sticks centred first)
+  fx.stick(0, 0.0);
+  std::this_thread::sleep_for(50ms);
+  fx.press();
+  fx.stick(0, -1.0);
+  CHECK(waitFor([&] { return fx.sim.state().axes[0] < at_stop[0] - 2.0; }, 3s));
+}
+
+TEST(teleop_watchdog_stops_when_gui_freezes) {
+  TeleopFixture fx;
+  fx.enable(TeleopMode::Axis);
+  fx.press();
+  fx.stick(0, 1.0);
+  std::this_thread::sleep_for(800ms);
+  fx.feeding = false;
+  std::this_thread::sleep_for(350ms);
+  const AxisArray at_stop = fx.sim.state().axes;
+  std::this_thread::sleep_for(400ms);
+  CHECK(largestAxisError(fx.sim.state().axes, at_stop) < 1e-9);
+  // the input coming back must not restart the motion while the deadman is still held
+  fx.feeding = true;
+  std::this_thread::sleep_for(900ms);
+  CHECK(largestAxisError(fx.sim.state().axes, at_stop) < 1e-9);
+}
+
+TEST(teleop_limits_and_workspace) {
+  TeleopFixture fx({160, -90, 90, 0, 45, 0});
+  fx.enable(TeleopMode::Axis);
+  fx.press();
+  fx.stick(0, 1.0);
+  std::this_thread::sleep_for(2000ms);
+  CHECK(fx.settled());
+  CHECK(fx.sim.state().axes[0] <= 169.0 + 1e-6 && fx.sim.state().axes[0] > 165.0);
+  fx.stick(0, -1.0);  // away from the limit works
+  CHECK(waitFor([&] { return fx.sim.state().axes[0] < 164.0; }, 2s));
+  fx.stick(0, 0.0);
+  CHECK(fx.settled());
+
+  // stretch the arm until the workspace ends: nothing may be rejected
+  fx.enable(TeleopMode::Cartesian);
+  std::this_thread::sleep_for(200ms);
+  fx.stick(2, 1.0);
+  std::this_thread::sleep_for(9000ms);
+  std::cerr << "  z = " << fx.sim.state().tcp.z << ", " << fx.teleop->status().text << "\n";
+  CHECK(fx.teleop->status().phase == TeleopPhase::Blocked);
+  fx.stick(2, 0.0);
+  CHECK(fx.settled());
+  for (const auto& r : fx.client->recentCommands(200)) CHECK(r.status == CommandStatus::Done);
+}
+
+TEST(teleop_other_source_stops_it) {
+  TeleopFixture fx;
+  fx.enable(TeleopMode::Axis);
+  fx.press();
+  fx.stick(0, 1.0);
+  std::this_thread::sleep_for(800ms);
+  CHECK(waitFor([&] { return fx.client->moveAxisPtp({90, -90, 90, 0, 0, 0}, 10.0, 0, 0).ok; }, 1s));
+  std::this_thread::sleep_for(300ms);
+  const AxisArray at_stop = fx.sim.state().axes;
+  std::this_thread::sleep_for(500ms);
+  CHECK(largestAxisError(fx.sim.state().axes, at_stop) < 1e-9);
+  CHECK(fx.teleop->status().phase == TeleopPhase::Blocked);
+}
+
+TEST(teleop_slow_state_channel) {
+  TeleopFixture fx({0, -90, 90, 0, 45, 0}, 170);  // ~6 Hz as measured on the real robot
+  fx.enable(TeleopMode::Cartesian);
+  fx.press();
+  const Frame p0 = fx.sim.state().tcp;
+  for (int k = 0; k < 4; ++k) {  // short taps: no drift from outdated positions
+    fx.stick(1, k % 2 == 0 ? 1.0 : -1.0);
+    std::this_thread::sleep_for(700ms);
+    fx.stick(1, 0.0);
+    CHECK(fx.settled());
+  }
+  const Frame p1 = fx.sim.state().tcp;
+  CHECK_NEAR(p1.x, p0.x, 0.05);
+  CHECK_NEAR(p1.z, p0.z, 0.05);
+  CHECK(std::abs(p1.y - p0.y) < 40.0);
+  for (const auto& r : fx.client->recentCommands(200)) CHECK(r.status == CommandStatus::Done);
 }
 
 // ==================================================================== main

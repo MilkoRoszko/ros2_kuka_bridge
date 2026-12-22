@@ -63,6 +63,7 @@ target_link_libraries(imgui PUBLIC glfw OpenGL::GL ${CMAKE_DL_LIBS})
 add_executable(kuka_gui
   src/main.cpp
   src/gui_app.cpp
+  src/gamepad.cpp
 )
 target_link_libraries(kuka_gui PRIVATE imgui kuka_comm)
 target_compile_options(kuka_gui PRIVATE ${KUKA_WARNINGS})

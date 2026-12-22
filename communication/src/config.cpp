@@ -107,6 +107,11 @@ bool loadConfigFile(const std::string& path, BridgeConfig& cfg, std::string* err
       {"max_approx_mm", [&](const std::string& v) { return parseDouble(v, cfg.max_approx_mm); }},
       {"default_approx_mm", [&](const std::string& v) { return parseDouble(v, cfg.default_approx_mm); }},
       {"max_sequence_length", [&](const std::string& v) { return parseInt(v, cfg.max_sequence_length); }},
+      {"teleop_max_lin_mm_s", [&](const std::string& v) { return parseDouble(v, cfg.teleop_max_lin_mm_s); }},
+      {"teleop_max_rot_deg_s", [&](const std::string& v) { return parseDouble(v, cfg.teleop_max_rot_deg_s); }},
+      {"teleop_max_axis_deg_s", [&](const std::string& v) { return parseDouble(v, cfg.teleop_max_axis_deg_s); }},
+      {"teleop_segment_ms", [&](const std::string& v) { return parseInt(v, cfg.teleop_segment_ms); }},
+      {"teleop_lookahead", [&](const std::string& v) { return parseInt(v, cfg.teleop_lookahead); }},
       {"joint_names", [&](const std::string& v) { return parseStringList(v, cfg.joint_names); }},
       {"base_frame_id", [&](const std::string& v) { cfg.base_frame_id = unquote(v); return true; }},
       {"accept_motion_commands", [&](const std::string& v) { return parseBool(v, cfg.accept_motion_commands); }},
@@ -154,6 +159,10 @@ std::string validate(const BridgeConfig& c) {
   if (c.default_approx_mm < 0.0 || c.default_approx_mm > c.max_approx_mm)
     return "default_approx_mm must be in [0, max_approx_mm]";
   if (c.max_sequence_length < 1) return "max_sequence_length must be >= 1";
+  if (c.teleop_max_lin_mm_s <= 0.0 || c.teleop_max_rot_deg_s <= 0.0 || c.teleop_max_axis_deg_s <= 0.0)
+    return "teleop_max_* speeds must be > 0";
+  if (c.teleop_segment_ms < 50 || c.teleop_segment_ms > 500) return "teleop_segment_ms must be 50..500";
+  if (c.teleop_lookahead < 1 || c.teleop_lookahead > 6) return "teleop_lookahead must be 1..6";
   return {};
 }
 

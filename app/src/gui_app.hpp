@@ -8,11 +8,14 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "gamepad.hpp"
 #include "kuka_bridge/config.hpp"
 #include "kuka_bridge/kuka_client.hpp"
+#include "kuka_bridge/teleop.hpp"
 
 #ifdef KUKA_GUI_WITH_SIM
 #include "robot_simulator.hpp"
@@ -65,6 +68,9 @@ class GuiApp {
   void drawConnectionWindow();
   void drawStateWindow();
   void drawMotionWindow();
+  void drawManualTab(const std::optional<RobotState>& state, bool can_move, bool can_jog);
+  void drawGamepadTab();
+  void updateTeleop();  // gamepad buttons + input for the teleop thread, every frame
   void drawCommandsWindow();
   void drawSequenceWindow();
   void runSequence();
@@ -111,6 +117,12 @@ class GuiApp {
   std::deque<LogLine> log_;
   int log_min_level_ = 1;  // Info
   bool log_autoscroll_ = true;
+
+  // gamepad teleoperation
+  Gamepad gamepad_;
+  std::unique_ptr<Teleop> teleop_;
+  TeleopSettings teleop_settings_;
+  bool teleop_on_ = false;
 
   bool quit_requested_ = false;
   bool show_demo_ = false;

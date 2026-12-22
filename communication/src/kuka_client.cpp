@@ -695,7 +695,7 @@ void KukaClient::onCommandElement(const xml::Element& element) {
   if (changed) {
     const LogLevel lvl = (ack->status == AckStatus::Rejected || ack->status == AckStatus::Aborted)
                              ? LogLevel::Warn
-                             : LogLevel::Info;
+                             : (copy.command.quiet ? LogLevel::Debug : LogLevel::Info);
     log(lvl, "#" + std::to_string(ack->id) + " " + toString(copy.command.type) + " -> " + toString(copy.status));
     notifyCommand(copy);
   }

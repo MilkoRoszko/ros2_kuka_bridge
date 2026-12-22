@@ -21,6 +21,7 @@ add_library(kuka_comm STATIC
   src/tcp.cpp
   src/eki_channel.cpp
   src/kuka_client.cpp
+  src/teleop.cpp
 )
 add_library(kuka_bridge::comm ALIAS kuka_comm)
 target_include_directories(kuka_comm PUBLIC
@@ -77,5 +78,5 @@ if(BUILD_TESTING)
     KUKA_BRIDGE_SOURCE_CONFIG="${PROJECT_SOURCE_DIR}/config/kuka_bridge.yaml"
     KUKA_BRIDGE_SOURCE_URDF="${PROJECT_SOURCE_DIR}/config/urdf/kr6_r900_sixx.urdf")
   add_test(NAME kuka_comm_tests COMMAND kuka_comm_tests)
-  set_tests_properties(kuka_comm_tests PROPERTIES TIMEOUT 60)
+  set_tests_properties(kuka_comm_tests PROPERTIES TIMEOUT 120)
 endif()

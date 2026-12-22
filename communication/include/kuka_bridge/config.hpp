@@ -37,6 +37,13 @@ struct BridgeConfig {
   // from a PC-side queue, so it may be longer than the EKI memory.
   int max_sequence_length = 500;
 
+  // --- gamepad teleoperation (GUI) - speeds at 100 % speed scale and full stick ---
+  double teleop_max_lin_mm_s = 50.0;
+  double teleop_max_rot_deg_s = 15.0;
+  double teleop_max_axis_deg_s = 15.0;
+  int teleop_segment_ms = 150;  // duration of one motion segment
+  int teleop_lookahead = 3;     // segments on the robot at once (<= max_inflight_commands)
+
   // --- ROS 2 ---
   std::vector<std::string> joint_names{"joint_a1", "joint_a2", "joint_a3",
                                        "joint_a4", "joint_a5", "joint_a6"};
